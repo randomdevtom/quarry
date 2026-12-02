@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/randomdevtom/quarry/actions/workflows/build.yml"><img src="https://github.com/randomdevtom/quarry/actions/workflows/build.yml/badge.svg" alt="build"></a>
+  <a href="https://github.com/randomdevtom/quarry/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/randomdevtom/quarry/build.yml?branch=main&label=build" alt="build"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d79a4a" alt="MIT license"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-a8743a" alt="version 0.3.0"></a>
 </p>
