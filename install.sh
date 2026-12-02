@@ -25,8 +25,8 @@ BIN_LINK="$HOME/.local/bin/quarry"
 # an install for users is a snapshot of main (no git): $APP, with llama.cpp built once next to it
 APP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/quarry"
 APP="$APP_HOME/app"
-GH_API="https://api.github.com/repos/randomdevtom/quarry"
-TARBALL="https://codeload.github.com/randomdevtom/quarry/tar.gz"
+GH_API="${QUARRY_GH_API:-https://api.github.com/repos/randomdevtom/quarry}"            # (overridable for tests)
+TARBALL="${QUARRY_TARBALL:-https://codeload.github.com/randomdevtom/quarry/tar.gz}"
 ARCHS="qwen35moe qwen3moe mellum lfm2moe laguna inkling2_loop"   # what Quarry runs
 
 MODEL="" PORT=8090 CTX=16384 CACHE="" MODELS_DIR="$HOME/models/quarry"
@@ -257,6 +257,15 @@ if [ "$UPDATE" = 1 ]; then
     # the new version of this script finishes the job (its build steps may have changed)
     args=(--after-pull); [ "$FORCE" = 1 ] && args+=(--force)
     exec bash "$ROOT/install.sh" "${args[@]}"
+  fi
+  # an older installer's clone (shallow) that its old script just pulled: from here on it is a
+  # snapshot install in $APP, built from the same commit
+  if [ "$SNAP" = 0 ] && [ -d "$ROOT/.git" ] && [ "$(git -C "$ROOT" rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
+    sha="$(git -C "$ROOT" rev-parse HEAD)"
+    ok "moving Quarry from $ROOT to $APP"
+    fetch_snapshot "$sha" "$APP_HOME/new" || die "could not download Quarry from $REPO_URL"
+    args=(--after-pull); [ "$FORCE" = 1 ] && args+=(--force)
+    exec bash "$APP_HOME/new/install.sh" "${args[@]}"
   fi
   step "Building"
   build_llama
