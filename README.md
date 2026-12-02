@@ -273,6 +273,9 @@ laptop like this one. Later turns reuse the cached prefix and only process what'
   relative-position attention with sinks, short convolutions, sigmoid-routed MoE).
 - `src/quants.c`: Q3_K, Q4_K, Q5_K, Q6_K, Q4_0, Q4_1, Q5_0 and Q8_0 kernels (AVX-512 VNNI),
   checked against gguf-py. Q3_K matvec reaches ~21GB/s on 2 cores, close to RAM speed.
+  Every other GGUF type (IQ1_S..IQ4_XS, Q2_K, Q5_1, TQ1_0/TQ2_0, MXFP4, BF16, ...) runs
+  through ggml-cpu's own kernels (`gq_*`).
+- `src/launch.c`: the `quarry` menu, terminal chat, and the model store (`pull`, `list`, `rm`).
 - `src/qgguf.c`: GGUF reader. Dense tensors are loaded into RAM, experts are addressed
   by file offset.
 - `src/main.c`: CLI and HTTP server (chat templates, tool calling, streaming).
@@ -283,7 +286,10 @@ and MBPP against a running server.
 
 ## Limits
 
-- architectures: qwen3moe, qwen35moe (Qwen3.5/3.6 MoE text), mellum, inkling2_loop, lfm2moe
+- architectures: qwen3moe, qwen35moe (Qwen3.5/3.6 MoE text), mellum, inkling2_loop, lfm2moe, laguna
+- quants: all GGUF types; the ones without a kernel of Quarry's own (IQ*, Q2_K, ...) read
+  prompts through the float path and generate through ggml-cpu's kernels, so they are slower
+  per byte than Q3_K-Q6_K, though smaller files read less from the SSD
 - x86-64 with AVX-512 VNNI only (Ice Lake or newer, Zen 4 or newer)
 - one sequence at a time; batched prompt processing for Qwen3-Coder (Q3_K weights),
   Qwen3.5/3.6 (Q3_K-Q6_K) and LFM2 (Q4_K, Q6_K); Inkling runs token by token

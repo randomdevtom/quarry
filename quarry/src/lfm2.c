@@ -315,9 +315,18 @@ typedef struct {
     int n, have_k, have_32, have_kr;
     block_q8_K *qk, *qkr;
     act32 a;
+    gq_in g;                        // other GGML types (quants.h)
 } qin;
 
+// types with a kernel of Quarry's own here; the rest go through ggml-cpu (quants.h)
+static inline int native_type(int type) {
+    switch (type) {
+    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q4_KR: case GT_Q5_K: case GT_Q6_K: return 1;
+    }
+    return 0;
+}
 static void qin_need(qin *q, int type) {
+    if (!native_type(type)) { gq_need(&q->g, type, q->qk, &q->have_k); return; }
     if (type == GT_Q4_KR) {
         if (!q->have_k) { quantize_row_q8_K(q->x, q->qk, q->n); q->have_k = 1; }
         if (!q->have_kr) { q8k_permute_kr(q->qk, q->qkr, q->n); q->have_kr = 1; }
@@ -338,8 +347,7 @@ static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
     case GT_Q5_K: return vec_dot_q5_K_q8_K(n, (const block_q5_K *)row, q->qk);
     case GT_Q6_K: return vec_dot_q6_K_q8_K(n, (const block_q6_K *)row, q->qk);
     }
-    fprintf(stderr, "lfm2: no dot for type %d\n", type);
-    exit(1);
+    return gq_dot(&q->g, type, n, row);
 }
 
 // a set of T quantized-activation slots, each for vectors of up to `cap` values
@@ -362,7 +370,7 @@ static void qset_alloc(qset *s, int T, int cap) {
 // slot t now holds vector x of n values (quantized when first needed)
 static qin *qset_set(qset *s, int t, const float *x, int n) {
     qin *q = &s->q[t];
-    q->x = x; q->n = n; q->have_k = q->have_32 = q->have_kr = 0;
+    q->x = x; q->n = n; q->have_k = q->have_32 = q->have_kr = 0; gq_reset(&q->g, x, n);
     q->qk = s->qk + (size_t)t * (s->cap / QK_K + 1);
     q->qkr = s->qkr + (size_t)t * (s->cap / QK_K + 1);
     q->a = (act32){s->qs + (size_t)t * s->cap, s->d + (size_t)t * (s->cap / 32 + 1), s->s + (size_t)t * (s->cap / 32 + 1)};

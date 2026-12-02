@@ -10,6 +10,9 @@ ifneq ($(wildcard $(LLAMA_BIN)/libllama.so),)
 LLAMA_FLAGS = -I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include -L$(LLAMA_BIN) -Wl,-rpath,$(abspath $(LLAMA_BIN))
 endif
 LLAMA_LIBS = $(LLAMA_FLAGS) -lllama -lggml -lggml-base
+# every quant type without a kernel of Quarry's own (IQ*, Q2_K, TQ*, MXFP4, BF16, ...) runs
+# through ggml-cpu's kernels
+LLAMA_LIBS += -lggml-cpu -DQUARRY_GGML
 # vision (Qwen3.5/3.6 images): llama.cpp's libmtmd, when it has been built
 ifneq ($(wildcard $(LLAMA_BIN)/libmtmd.so),)
 LLAMA_LIBS += -I$(LLAMA_DIR)/tools/mtmd -lmtmd -DQUARRY_VISION
@@ -48,6 +51,10 @@ test: build/quarry
 	$(CC) $(CFLAGS) $(CORE) tests/test_lag.c -o build/test_lag $(LDLIBS)
 	$(CC) $(CFLAGS) src/qgguf.c src/quants.c tests/test_kquants.c -o build/test_kquants $(LDLIBS)
 	./build/test_kquants
+ifneq ($(wildcard $(LLAMA_BIN)/libggml-cpu.so),)
+	$(CC) $(CFLAGS) src/qgguf.c src/quants.c tests/test_gq.c -o build/test_gq $(LDLIBS) $(LLAMA_LIBS)
+	./build/test_gq
+endif
 
 ref: tests/ref_dump.c tests/ref_logits.c
 	$(CC) -O2 -Wno-deprecated-declarations tests/ref_dump.c -o build/ref_dump $(LLAMA_LIBS)

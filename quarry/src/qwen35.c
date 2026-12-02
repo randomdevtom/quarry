@@ -467,13 +467,22 @@ typedef struct {
     int n, have_k, have_32;
     block_q8_K *qk;
     act32 a;
+    gq_in g;                        // other GGML types (quants.h)
 } qin;
 static void qin_init(qin *q, const float *x, int n, block_q8_K *kbuf, int8_t *qs, float *d, int32_t *s) {
-    q->x = x; q->n = n; q->have_k = q->have_32 = 0;
+    q->x = x; q->n = n; q->have_k = q->have_32 = 0; gq_reset(&q->g, x, n);
     q->qk = kbuf; q->a = (act32){qs, d, s};
+}
+// types with a kernel of Quarry's own here; the rest go through ggml-cpu (quants.h)
+static inline int native_type(int type) {
+    switch (type) {
+    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: case GT_F32: case GT_F16: return 1;
+    }
+    return 0;
 }
 static void qin_need(qin *q, int type) {
     if (type == GT_F32 || type == GT_F16) return;   // these use the float input directly
+    if (!native_type(type)) { gq_need(&q->g, type, q->qk, &q->have_k); return; }
     if (type == GT_Q8_0 || type == GT_Q5_0 || type == GT_Q4_0 || type == GT_Q4_1) {
         if (!q->have_32) { quantize_row_a32(q->x, q->a, q->n); q->have_32 = 1; }
     } else if (!q->have_k) { quantize_row_q8_K(q->x, q->qk, q->n); q->have_k = 1; }
@@ -507,8 +516,7 @@ static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
         return s;
     }
     }
-    fprintf(stderr, "qwen35: no dot for type %d\n", type);
-    exit(1);
+    return gq_dot(&q->g, type, n, row);
 }
 
 // scratch shared by one forward call

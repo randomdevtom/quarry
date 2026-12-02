@@ -16,3 +16,8 @@ int quarry_rm(const char *name);
 // -m ARG: a file path as it is, else a model name: from the store, imported from a local Ollama,
 // or pulled. path gets the GGUF, mm its vision projector ("" if none). 0 on success
 int quarry_resolve(const char *arg, char *path, size_t n, char *mm, size_t mn);
+// the vision projector for a model file: mmproj.gguf in its own store folder, or an mmproj*.gguf
+// next to it whose name matches the model's (every word of the projector's name, quant and
+// precision words aside, is in the model's name) and whose projection width is the model's
+// embedding width. 0 and the path if found
+int quarry_find_mmproj(const char *model, char *out, size_t n);

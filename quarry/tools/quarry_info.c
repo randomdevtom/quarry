@@ -29,6 +29,18 @@ int main(int argc, char **argv) {
         if (strstr(t->name, "_exps.")) experts += t->nbytes; else dense += t->nbytes;
     }
     printf("tensors: %d  data offset: %llu\n", g.n_tensors, (unsigned long long)g.data_offset);
+    {   // tensor formats, by count
+        int ids[64], cnt[64], nt = 0;
+        for (int j = 0; j < g.n_tensors; j++) {
+            int k = 0;
+            while (k < nt && ids[k] != g.tensors[j].type) k++;
+            if (k == nt && nt < 64) { ids[nt] = g.tensors[j].type; cnt[nt++] = 0; }
+            if (k < nt) cnt[k]++;
+        }
+        printf("types:");
+        for (int k = 0; k < nt; k++) printf(" %s x%d", qg_type_name(ids[k]), cnt[k]);
+        printf("\n");
+    }
     printf("dense (kept in RAM): %.2f GB   experts (streamed): %.2f GB   total %.2f GB\n",
            dense / 1e9, experts / 1e9, total / 1e9);
     // sanity: last tensor must end inside the file

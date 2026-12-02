@@ -144,20 +144,36 @@ static void rmsnorm(float *o, const float *x, const float *w, int n, float eps) 
     for (int i = 0; i < n; i++) o[i] = x[i] * s * w[i];
 }
 
-// y[rows] = W (rows x cols, quantized) * x ; x given already quantized (q8_K)
-static void matvec_q(const uint8_t *w, int type, uint64_t row_bytes, int rows, int cols,
-                     const block_q8_K *xq, float *y) {
-    #pragma omp parallel for schedule(static) if (rows >= 256)
-    for (int r = 0; r < rows; r++) {
-        const uint8_t *row = w + (uint64_t)r * row_bytes;
-        y[r] = type == GT_Q3_K ? vec_dot_q3_K_q8_K(cols, (const block_q3_K *)row, xq)
-                               : vec_dot_q6_K_q8_K(cols, (const block_q6_K *)row, xq);
+// one input vector for the dot products: q8_K for Quarry's own K-quant kernels, plus whatever
+// other GGML types need (quants.h, gq_*)
+typedef struct { block_q8_K *qk; int have_k; gq_in g; } kin;
+static void kin_set(kin *k, const float *x, int n, block_q8_K *buf) { k->qk = buf; k->have_k = 0; gq_reset(&k->g, x, n); }
+static void kin_need(kin *k, int type) {   // before the parallel loop
+    if (type == GT_Q3_K || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K) {
+        if (!k->have_k) { quantize_row_q8_K(k->g.x, k->qk, k->g.n); k->have_k = 1; }
+    } else gq_need(&k->g, type, k->qk, &k->have_k);
+}
+static inline float kdot(int type, int n, const uint8_t *row, const kin *k) {
+    switch (type) {
+    case GT_Q3_K: return vec_dot_q3_K_q8_K(n, (const block_q3_K *)row, k->qk);
+    case GT_Q4_K: return vec_dot_q4_K_q8_K(n, (const block_q4_K *)row, k->qk);
+    case GT_Q5_K: return vec_dot_q5_K_q8_K(n, (const block_q5_K *)row, k->qk);
+    case GT_Q6_K: return vec_dot_q6_K_q8_K(n, (const block_q6_K *)row, k->qk);
     }
+    return gq_dot(&k->g, type, n, row);
+}
+
+// y[rows] = W (rows x cols, quantized) * x
+static void matvec_k(const uint8_t *w, int type, uint64_t row_bytes, int rows, int cols, const kin *k, float *y) {
+    #pragma omp parallel for schedule(static) if (rows >= 256)
+    for (int r = 0; r < rows; r++) y[r] = kdot(type, cols, w + (uint64_t)r * row_bytes, k);
 }
 
 static void matvec(const qmat *W, const float *x, float *y, block_q8_K *xq) {
-    quantize_row_q8_K(x, xq, W->cols);
-    matvec_q(W->data, W->type, W->row_bytes, W->rows, W->cols, xq, y);
+    kin k;
+    kin_set(&k, x, W->cols, xq);
+    kin_need(&k, W->type);
+    matvec_k(W->data, W->type, W->row_bytes, W->rows, W->cols, &k, y);
 }
 
 // NEOX-style RoPE (rotate halves), as used by qwen3 in llama.cpp
@@ -253,8 +269,7 @@ static void embed(qmodel *m, int token, float *out) {
     const qmat *E = &m->tok_embd;
     uint8_t *row = xalloc(E->row_bytes);
     read_at(&m->g, row, E->row_bytes, E->file_off + (uint64_t)token * E->row_bytes);
-    if (E->type == GT_Q3_K) dequant_row_q3_K((block_q3_K *)row, out, E->cols);
-    else dequant_row_q6_K((block_q6_K *)row, out, E->cols);
+    if (dequant_row(E->type, row, out, E->cols)) { fprintf(stderr, "quarry: cannot read token_embd type %s\n", qg_type_name(E->type)); exit(1); }
     free(row);
 }
 
@@ -274,7 +289,9 @@ float *model_forward(qmodel *m, int token, int pos) {
         qlayer *L = &m->layers[l];
         // ---- attention ----
         rmsnorm(m->xb, m->x, L->attn_norm, D, c->rms_eps);
-        quantize_row_q8_K(m->xb, xq, D);
+        kin ka;
+        kin_set(&ka, m->xb, D, xq);
+        kin_need(&ka, L->wq.type); kin_need(&ka, L->wk.type); kin_need(&ka, L->wv.type);
         {
             double _t = qt_now();
             const qmat *W3[3] = {&L->wq, &L->wk, &L->wv};
@@ -286,8 +303,7 @@ float *model_forward(qmodel *m, int token, int pos) {
                 int rr = r - (w == 0 ? 0 : w == 1 ? nq : nq + nk);
                 const qmat *W = W3[w];
                 const uint8_t *row = W->data + (uint64_t)rr * W->row_bytes;
-                Y3[w][rr] = W->type == GT_Q3_K ? vec_dot_q3_K_q8_K(D, (const block_q3_K *)row, xq)
-                                               : vec_dot_q6_K_q8_K(D, (const block_q6_K *)row, xq);
+                Y3[w][rr] = kdot(W->type, D, row, &ka);
             }
             qt_prof[0] += qt_now() - _t;
         }
@@ -323,8 +339,10 @@ float *model_forward(qmodel *m, int token, int pos) {
             for (int i = 0; i < 8; i++) _mm512_storeu_ps(out + 16 * i, o[i]);
         }
         qt_prof[1] += qt_now() - _ta;
-        quantize_row_q8_K(m->xb, xq, q_dim);
-        PT(0, matvec_q(L->wo.data, L->wo.type, L->wo.row_bytes, L->wo.rows, q_dim, xq, m->xb2));
+        kin ko;
+        kin_set(&ko, m->xb, q_dim, xq);
+        kin_need(&ko, L->wo.type);
+        PT(0, matvec_k(L->wo.data, L->wo.type, L->wo.row_bytes, L->wo.rows, q_dim, &ko, m->xb2));
         for (int i = 0; i < D; i++) m->x[i] += m->xb2[i];
 
         // ---- MoE FFN ----
@@ -369,7 +387,10 @@ float *model_forward(qmodel *m, int token, int pos) {
         }
         qt_prof[2] += qt_now() - _tr;
         double _te = qt_now();
-        quantize_row_q8_K(m->xb, xq, D);
+        kin ke;
+        kin_set(&ke, m->xb, D, xq);
+        kin_need(&ke, L->gate_exps.type); kin_need(&ke, L->up_exps.type);
+        const int gt = L->gate_exps.type, ut = L->up_exps.type, dt = L->down_exps.type;
         memset(m->xb2, 0, D * 4);
         int done[16] = {0};
         for (int n_done = 0; n_done < Ke;) {      // batch every expert in RAM; then wait for any of the rest
@@ -393,12 +414,13 @@ float *model_forward(qmodel *m, int token, int pos) {
             #pragma omp parallel for schedule(static)
             for (int r = 0; r < nb * 2 * F; r++) {
                 int j = r / (2 * F), rr = r % (2 * F);
-                if (rr < F) G[j * F + rr] = vec_dot_q3_K_q8_K(D, (const block_q3_K *)(gw[j] + rr * grb), xq);
-                else H[j * F + rr - F] = vec_dot_q3_K_q8_K(D, (const block_q3_K *)(uw[j] + (rr - F) * urb), xq);
+                if (rr < F) G[j * F + rr] = kdot(gt, D, gw[j] + rr * grb, &ke);
+                else H[j * F + rr - F] = kdot(ut, D, uw[j] + (rr - F) * urb, &ke);
             }
             double _tg = qt_now(); qt_dbg[0] += _tg - _tc;
             block_q8_K *hq = m->ehq;                 // [nb][F/QK_K]
             const int nbq = F / QK_K;
+            kin kd[16];
             for (int j = 0; j < nb; j++) {
                 float *g = G + j * F, *hh = H + j * F;
                 for (int i = 0; i < F; i += 16) {   // silu(g) * h = g * h / (1 + exp(-g))
@@ -407,14 +429,15 @@ float *model_forward(qmodel *m, int token, int pos) {
                     _mm512_storeu_ps(g + i, _mm512_div_ps(_mm512_mul_ps(gv, _mm512_loadu_ps(hh + i)),
                                                           _mm512_add_ps(_mm512_set1_ps(1.0f), e)));
                 }
-                quantize_row_q8_K(g, hq + j * nbq, F);
+                kin_set(&kd[j], g, F, hq + j * nbq);
+                kin_need(&kd[j], dt);
             }
             double _ts = qt_now(); qt_dbg[1] += _ts - _tg;
             float *O = m->eo;                        // [nb][D]
             #pragma omp parallel for schedule(static)
             for (int r = 0; r < nb * D; r++) {
                 int j = r / D, rr = r % D;
-                O[r] = vec_dot_q3_K_q8_K(F, (const block_q3_K *)(dw[j] + rr * drb), hq + j * nbq);
+                O[r] = kdot(dt, F, dw[j] + rr * drb, &kd[j]);
             }
             qt_dbg[2] += qt_now() - _ts;
             if (nb == 8) { qt_dbg[21] += qt_now() - _tc; qt_dbg[22] += 8; } else if (nb == 1) { qt_dbg[23] += qt_now() - _tc; qt_dbg[24] += 1; }

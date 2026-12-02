@@ -193,33 +193,38 @@ const qg_tensor *qg_find_tensor(const qg_file *g, const char *name) {
     return NULL;
 }
 
+// every GGML type: id, name, bytes per block, elements per block (sizes as in ggml)
+static const struct { int id; const char *name; int bytes, elems; } QG_TYPES[] = {
+    {0, "F32", 4, 1},        {1, "F16", 2, 1},        {2, "Q4_0", 18, 32},     {3, "Q4_1", 20, 32},
+    {6, "Q5_0", 22, 32},     {7, "Q5_1", 24, 32},     {8, "Q8_0", 34, 32},     {9, "Q8_1", 36, 32},
+    {10, "Q2_K", 84, 256},   {11, "Q3_K", 110, 256},  {12, "Q4_K", 144, 256},  {13, "Q5_K", 176, 256},
+    {14, "Q6_K", 210, 256},  {15, "Q8_K", 292, 256},  {16, "IQ2_XXS", 66, 256}, {17, "IQ2_XS", 74, 256},
+    {18, "IQ3_XXS", 98, 256}, {19, "IQ1_S", 50, 256}, {20, "IQ4_NL", 18, 32},  {21, "IQ3_S", 110, 256},
+    {22, "IQ2_S", 82, 256},  {23, "IQ4_XS", 136, 256}, {24, "I8", 1, 1},       {25, "I16", 2, 1},
+    {26, "I32", 4, 1},       {27, "I64", 8, 1},       {28, "F64", 8, 1},       {29, "IQ1_M", 56, 256},
+    {30, "BF16", 2, 1},      {34, "TQ1_0", 54, 256},  {35, "TQ2_0", 66, 256},  {39, "MXFP4", 17, 32},
+    {40, "NVFP4", 36, 64},   {41, "Q1_0", 18, 128},   {42, "Q2_0", 18, 64},    {43, "F8_E4M3", 1, 1},
+};
+static int qg_type_index(int type) {
+    for (unsigned i = 0; i < sizeof QG_TYPES / sizeof *QG_TYPES; i++)
+        if (QG_TYPES[i].id == type) return (int)i;
+    return -1;
+}
+
 size_t qg_type_block_bytes(int type) {
-    switch (type) {
-    case GT_F32: return 4;    case GT_F16: return 2;    case GT_BF16: return 2;
-    case GT_Q4_0: return 18;  case GT_Q4_1: return 20;  case GT_Q5_0: return 22; case GT_Q8_0: return 34;
-    case GT_Q2_K: return 84;  case GT_Q3_K: return 110;
-    case GT_Q4_K: return 144; case GT_Q5_K: return 176; case GT_Q6_K: return 210;
-    default: return 0;
-    }
+    const int i = qg_type_index(type);
+    return i < 0 ? 0 : QG_TYPES[i].bytes;
 }
 
 int qg_type_block_elems(int type) {
-    switch (type) {
-    case GT_F32: case GT_F16: case GT_BF16: return 1;
-    case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q8_0: return 32;
-    case GT_Q2_K: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 256;
-    default: return 0;
-    }
+    const int i = qg_type_index(type);
+    return i < 0 ? 0 : QG_TYPES[i].elems;
 }
 
 const char *qg_type_name(int type) {
-    switch (type) {
-    case GT_F32: return "F32";   case GT_F16: return "F16";   case GT_BF16: return "BF16";
-    case GT_Q4_0: return "Q4_0"; case GT_Q4_1: return "Q4_1"; case GT_Q5_0: return "Q5_0"; case GT_Q8_0: return "Q8_0";
-    case GT_Q2_K: return "Q2_K"; case GT_Q3_K: return "Q3_K";
-    case GT_Q4_K: return "Q4_K"; case GT_Q5_K: return "Q5_K"; case GT_Q6_K: return "Q6_K";
-    default: return "?";
-    }
+    if (type == 100) return "Q4_KR";   // Quarry's in-place reordered Q4_K
+    const int i = qg_type_index(type);
+    return i < 0 ? "?" : QG_TYPES[i].name;
 }
 
 uint64_t qg_row_bytes(int type, int64_t n) {

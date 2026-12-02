@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -28,6 +29,7 @@
 
 #include "launch.h"
 #include "qgguf.h"
+#include "quants.h"
 
 #define B_ "\x1b[1m"
 #define D_ "\x1b[2m"
@@ -336,8 +338,12 @@ static int gguf_facts(const char *path, char *arch, size_t an, double *gb, doubl
     const char *a = qg_get_str(&g, "general.architecture");
     snprintf(arch, an, "%s", a ? a : "?");
     uint64_t ex = 0;
-    for (int j = 0; j < g.n_tensors; j++)
+    int bad = -1;
+    for (int j = 0; j < g.n_tensors; j++) {
         if (strstr(g.tensors[j].name, "_exps.")) ex += g.tensors[j].nbytes;
+        if (bad < 0 && !q_type_runnable(g.tensors[j].type)) bad = g.tensors[j].type;
+    }
+    if (bad >= 0) snprintf(arch, an, "%s (%s)", a ? a : "?", qg_type_name(bad));   // not runnable: no longer a plain arch name
     if (gb) *gb = g.file_size / 1e9;
     if (exp_gb) *exp_gb = ex / 1e9;
     qg_close(&g);
@@ -458,18 +464,36 @@ static void scan_store(mlist *l) {
     closedir(d);
 }
 
-// loose GGUF files: ~/models, ~/models/quarry (the installer's folder) and the configured model
+// loose GGUF files: ~/models, ~/models/quarry (the installer's folder), the configured model's
+// folder, and the folders in QUARRY_MODEL_DIRS (colon-separated; environment or quarry.env)
+#define MAX_DIRS 24
+static void add_dir(char dirs[][4096], int *nd, const char *d) {
+    char p[4096];
+    if (!d || !*d || *nd >= MAX_DIRS) return;
+    if (d[0] == '~' && (d[1] == '/' || !d[1])) snprintf(p, sizeof p, "%s%s", home_dir(), d + 1);
+    else snprintf(p, sizeof p, "%s", d);
+    size_t l = strlen(p);
+    while (l > 1 && p[l - 1] == '/') p[--l] = 0;
+    for (int k = 0; k < *nd; k++) if (!strcmp(dirs[k], p)) return;
+    snprintf(dirs[(*nd)++], 4096, "%s", p);
+}
+static void add_dir_list(char dirs[][4096], int *nd, const char *list) {
+    char b[8192];
+    if (!list) return;
+    snprintf(b, sizeof b, "%s", list);
+    for (char *t = strtok(b, ":"); t; t = strtok(NULL, ":")) add_dir(dirs, nd, t);
+}
 static void scan_files(mlist *l, int all) {
-    char dirs[3][4096];
+    static char dirs[MAX_DIRS][4096];
     int nd = 0;
-    snprintf(dirs[nd++], 4096, "%s/models", home_dir());
-    snprintf(dirs[nd++], 4096, "%s/models/quarry", home_dir());
+    char tmp[4096];
+    snprintf(tmp, sizeof tmp, "%s/models", home_dir()); add_dir(dirs, &nd, tmp);
+    snprintf(tmp, sizeof tmp, "%s/models/quarry", home_dir()); add_dir(dirs, &nd, tmp);
     char cur[4096];
-    if (conf_get("QUARRY_MODEL", cur, sizeof cur) && strrchr(cur, '/')) {
-        snprintf(dirs[nd], 4096, "%s", cur);
-        *strrchr(dirs[nd], '/') = 0;
-        if (strcmp(dirs[nd], dirs[0]) && strcmp(dirs[nd], dirs[1])) nd++;
-    }
+    if (conf_get("QUARRY_MODEL", cur, sizeof cur) && strrchr(cur, '/')) { *strrchr(cur, '/') = 0; add_dir(dirs, &nd, cur); }
+    add_dir_list(dirs, &nd, getenv("QUARRY_MODEL_DIRS"));
+    char list[8192];
+    if (conf_get("QUARRY_MODEL_DIRS", list, sizeof list)) add_dir_list(dirs, &nd, list);
     for (int k = 0; k < nd; k++) {
         DIR *d = opendir(dirs[k]);
         if (!d) continue;
@@ -491,19 +515,49 @@ static void scan_files(mlist *l, int all) {
             snprintf(e->arch, sizeof e->arch, "%s", arch);
             snprintf(e->path, sizeof e->path, "%s", p);
             snprintf(e->name, sizeof e->name, "%.*s", (int)(l2 - 5), nm);
+            quarry_find_mmproj(p, e->mmproj, sizeof e->mmproj);
         }
         closedir(d);
     }
 }
 
-// where a local Ollama keeps its models
+// OLLAMA_MODELS as an ollama systemd service sets it (system or user unit), "" if not set
+static void ollama_service_dir(int user, char *o, size_t n) {
+    o[0] = 0;
+    if (!have_cmd("systemctl")) return;
+    char *av[] = {"systemctl", user ? "--user" : "--system", "show", "ollama.service", "-p", "Environment", "--value", NULL};
+    char *out = run_capture(av, NULL);
+    if (!out) return;
+    char *p = strstr(out, "OLLAMA_MODELS=");
+    if (p) {
+        p += 14;
+        size_t l = strcspn(p, " \n\"");
+        snprintf(o, n, "%.*s", (int)l, p);
+    }
+    free(out);
+}
+
+// where a local Ollama keeps its models (manifests/ and blobs/ under each root)
 static int ollama_roots(char roots[][1024], int max) {
-    int n = 0;
+    char cand[8][1024];
+    int nc = 0;
     const char *env = getenv("OLLAMA_MODELS");
-    if (env && *env && n < max) snprintf(roots[n++], 1024, "%s", env);
-    if (n < max) snprintf(roots[n++], 1024, "%s/.ollama/models", home_dir());
-    if (n < max) snprintf(roots[n++], 1024, "/var/lib/ollama/.ollama/models");
-    if (n < max) snprintf(roots[n++], 1024, "/usr/share/ollama/.ollama/models");
+    if (env && *env) snprintf(cand[nc++], 1024, "%s", env);
+    ollama_service_dir(0, cand[nc], 1024); if (cand[nc][0]) nc++;   // e.g. Arch: /var/lib/ollama
+    ollama_service_dir(1, cand[nc], 1024); if (cand[nc][0]) nc++;
+    snprintf(cand[nc++], 1024, "%s/.ollama/models", home_dir());
+    snprintf(cand[nc++], 1024, "/var/lib/ollama");
+    snprintf(cand[nc++], 1024, "/var/lib/ollama/.ollama/models");
+    snprintf(cand[nc++], 1024, "/usr/share/ollama/.ollama/models");
+    int n = 0;
+    for (int i = 0; i < nc && n < max; i++) {   // existing ones, each once
+        char rp[PATH_MAX], md[1100];
+        snprintf(md, sizeof md, "%s/manifests", cand[i]);
+        if (!realpath(cand[i], rp) || access(md, R_OK)) continue;
+        int dup = 0;
+        for (int k = 0; k < n; k++) if (!strcmp(roots[k], rp)) dup = 1;
+        if (!dup) snprintf(roots[n++], 1024, "%s", rp);
+    }
     return n;
 }
 
@@ -567,8 +621,8 @@ static void blob_path(const char *root, const char *digest, char *o, size_t n) {
 
 // models of a local Ollama that Quarry can run (all: every GGUF model)
 static void scan_ollama(mlist *l, int all) {
-    char roots[4][1024];
-    const int nr = ollama_roots(roots, 4);
+    char roots[8][1024];
+    const int nr = ollama_roots(roots, 8);
     for (int r = 0; r < nr; r++) {
         char md[1100];
         snprintf(md, sizeof md, "%s/manifests", roots[r]);
@@ -643,6 +697,86 @@ static void catalog(mlist *l, int all) {
     scan_store(l);
     scan_files(l, all);
     scan_ollama(l, all);
+}
+
+// ---------------------------------------------------------------- vision projectors
+
+static int64_t model_embd(const char *path) {
+    qg_file g;
+    char magic[4] = {0};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    const int ok = read(fd, magic, 4) == 4 && !memcmp(magic, "GGUF", 4);
+    close(fd);
+    if (!ok || qg_open(&g, path)) return -1;
+    const char *a = qg_get_str(&g, "general.architecture");
+    char k[128];
+    int64_t v = -1;
+    if (a && strcmp(a, "clip")) { snprintf(k, sizeof k, "%s.embedding_length", a); v = qg_get_int(&g, k, -1); }
+    else v = qg_get_int(&g, "clip.vision.projection_dim", -1);
+    qg_close(&g);
+    return v;
+}
+
+// a word of a projector's name that says nothing about which model it is for
+static int weak_word(const char *w) {
+    if (!*w || !strcmp(w, "mmproj") || !strcmp(w, "model") || !strcmp(w, "vision") || !strcmp(w, "gguf")) return 1;
+    if (!strcmp(w, "f16") || !strcmp(w, "f32") || !strcmp(w, "bf16") || !strcmp(w, "fp16") || !strcmp(w, "fp32")) return 1;
+    if ((w[0] == 'q' || (w[0] == 'i' && w[1] == 'q')) && isdigit((unsigned char)w[w[0] == 'q' ? 1 : 2])) return 1;   // q8, iq4, ...
+    for (const char *c = w; *c; c++) if (!isdigit((unsigned char)*c)) return 0;
+    return 1;   // a bare number
+}
+
+// how well a projector's name fits a model's name: matched words, or -1 if one does not fit
+static int name_fit(const char *proj_base, const char *model_base) {
+    char p[512], m[512];
+    snprintf(p, sizeof p, "%s", proj_base);
+    snprintf(m, sizeof m, "%s", model_base);
+    for (char *c = p; *c; c++) *c = tolower((unsigned char)*c);
+    for (char *c = m; *c; c++) *c = tolower((unsigned char)*c);
+    char *dot = strstr(p, ".gguf");
+    if (dot) *dot = 0;
+    int words = 0;
+    for (char *w = strtok(p, "-_ "); w; w = strtok(NULL, "-_ ")) {
+        if (weak_word(w)) continue;
+        if (!strstr(m, w)) return -1;
+        words++;
+    }
+    return words;
+}
+
+int quarry_find_mmproj(const char *model, char *out, size_t n) {
+    out[0] = 0;
+    char dir[4096];
+    snprintf(dir, sizeof dir, "%s", model);
+    char *sl = strrchr(dir, '/');
+    const char *base = sl ? sl + 1 : model;
+    if (sl) *sl = 0; else snprintf(dir, sizeof dir, ".");
+    char own[4200];   // a store folder holds one model: its projector is simply mmproj.gguf
+    snprintf(own, sizeof own, "%s/mmproj.gguf", dir);
+    if (!strcmp(base, "model.gguf") && is_file(own)) { snprintf(out, n, "%s", own); return 0; }
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    const int64_t embd = model_embd(model);
+    int best = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        char low[512];
+        snprintf(low, sizeof low, "%s", de->d_name);
+        for (char *c = low; *c; c++) *c = tolower((unsigned char)*c);
+        const size_t l = strlen(low);
+        if (!strstr(low, "mmproj") || l < 6 || strcmp(low + l - 5, ".gguf")) continue;
+        const int fit = name_fit(de->d_name, base);
+        if (fit <= best) continue;   // needs at least one word in common, and every word to fit
+        char p[4400];
+        snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+        const int64_t pd = model_embd(p);
+        if (embd > 0 && pd > 0 && pd != embd) continue;   // made for a model of another width
+        best = fit;
+        snprintf(out, n, "%s", p);
+    }
+    closedir(d);
+    return out[0] ? 0 : -1;
 }
 
 // ---------------------------------------------------------------- the store
@@ -739,8 +873,8 @@ static int fetch_blob(const mref *r, const mlayer *L, const char *dst, const cha
 
 // an Ollama blob already on this machine (same digest and size)
 static int local_blob(const mlayer *L, char *o, size_t n) {
-    char roots[4][1024];
-    const int nr = ollama_roots(roots, 4);
+    char roots[8][1024];
+    const int nr = ollama_roots(roots, 8);
     for (int r = 0; r < nr; r++) {
         blob_path(roots[r], L->digest, o, n);
         struct stat st;
@@ -1367,11 +1501,14 @@ static void models_menu(void) {
         printf("\x1b[K");
         char cur[4096] = "";
         conf_get("QUARRY_MODEL", cur, sizeof cur);
-        const int n = l.n + 1;
+        const int X = 2;   // the two actions before the models
+        const int n = l.n + X;
         char **lab = calloc(n, sizeof *lab), **hint = calloc(n, sizeof *hint);
         lab[0] = strdup("+ Pull a model…");
         hint[0] = strdup("from the Ollama library or Hugging Face, saved in ~/.quarry/models");
-        int sel = 1;
+        lab[1] = strdup("+ Add a model folder…");
+        hint[1] = strdup("where you keep GGUF files (QUARRY_MODEL_DIRS)");
+        int sel = X;
         for (int i = 0; i < l.n; i++) {
             const mentry *e = &l.v[i];
             char h[256];
@@ -1379,9 +1516,9 @@ static void models_menu(void) {
                      e->src == SRC_OLLAMA ? " · from your Ollama" : e->src == SRC_FILE ? " · file" : "");
             char lb[256];
             snprintf(lb, sizeof lb, "%s%s", e->name, !strcmp(e->path, cur) ? "  ●" : "");
-            if (!strcmp(e->path, cur)) sel = i + 1;
-            lab[i + 1] = strdup(lb);
-            hint[i + 1] = strdup(h);
+            if (!strcmp(e->path, cur)) sel = i + X;
+            lab[i + X] = strdup(lb);
+            hint[i + X] = strdup(h);
         }
         char sub[256];
         snprintf(sub, sizeof sub, "%d model%s Quarry can run · ● = the server's model", l.n, l.n == 1 ? "" : "s");
@@ -1390,8 +1527,22 @@ static void models_menu(void) {
         free(lab); free(hint);
         if (k == -1) { free(l.v); return; }
         if (k == 0) { free(l.v); pull_prompt(); continue; }
-        if (k <= -3) {   // d on a model: remove it from the store
-            mentry e = l.v[-k - 3];
+        if (k == 1) {
+            free(l.v);
+            char d[4096], cur_dirs[8192] = "", nd[12300];
+            if (read_line("  folder: ", d, sizeof d) || !d[0]) continue;
+            char full[4200];
+            if (d[0] == '~') snprintf(full, sizeof full, "%s%s", home_dir(), d + 1); else snprintf(full, sizeof full, "%s", d);
+            struct stat st;
+            if (stat(full, &st) || !S_ISDIR(st.st_mode)) { printf(R_ "  not a folder: %s" N_ "\n", full); wait_enter(); continue; }
+            conf_get("QUARRY_MODEL_DIRS", cur_dirs, sizeof cur_dirs);
+            snprintf(nd, sizeof nd, "%s%s%s", cur_dirs, cur_dirs[0] ? ":" : "", full);
+            conf_set("QUARRY_MODEL_DIRS", nd);
+            printf(G_ "  ✓ added" N_ "\n");
+            continue;
+        }
+        if (k <= -2 - X) {   // d on a model: remove it from the store
+            mentry e = l.v[-k - 2 - X];
             free(l.v);
             if (e.src != SRC_STORE) { printf("  %s is not in Quarry's store (%s); remove it there\n", e.name, e.src == SRC_OLLAMA ? "it is Ollama's: ollama rm" : e.path); wait_enter(); continue; }
             if (!strcmp(e.path, cur)) { printf("  that is the server's model; pick another one first\n"); wait_enter(); continue; }
@@ -1400,8 +1551,8 @@ static void models_menu(void) {
             if (yes_no(q, 0)) quarry_rm(e.name);
             continue;
         }
-        if (k < 1) { free(l.v); continue; }
-        mentry e = l.v[k - 1];
+        if (k < X) { free(l.v); continue; }
+        mentry e = l.v[k - X];
         free(l.v);
         char path[4096], mm[4096] = "";
         snprintf(path, sizeof path, "%s", e.path);

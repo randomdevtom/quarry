@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- every GGUF quant type: IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS, Q2_K,
+  Q5_1, TQ1_0/TQ2_0, MXFP4/NVFP4, BF16, ... run through ggml-cpu's kernels (Quarry's own kernels
+  stay for Q3_K..Q6_K and Q4_0/Q4_1/Q5_0/Q8_0), on all architectures; qwen3moe no longer reads
+  other types as Q6_K. A model with a type the build cannot run fails up front with one clear
+  message, and the menu and `quarry list` leave such models out. `tests/test_gq.c` in `make test`
+- `quarry-info`: right sizes for every type (IQ files were reported far too small), and a
+  `types:` line
+- vision: a projector next to a model is used only when its name matches the model's and its
+  width is the model's; it no longer picks another model's mmproj from the same folder
+- Ollama: models of the system service are found (Arch: OLLAMA_MODELS=/var/lib/ollama, read
+  from the service's environment too)
+- `QUARRY_MODEL_DIRS` (environment or quarry.env, colon-separated) and "Add a model folder" in
+  the menu; `--help` lists every architecture
 - installer: one command, no questions (service and hourly updates on by default; --tailscale and --opencode only when asked)
 - updates: `quarry update` (or `./install.sh --update`) pulls, rebuilds (llama.cpp only when its
   pinned version changed) and restarts the service once it has been idle for 10 minutes; the

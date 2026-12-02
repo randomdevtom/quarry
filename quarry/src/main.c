@@ -30,6 +30,7 @@
 #include "qwen35.h"
 #include "gpu.h"
 #include "launch.h"
+#include "quants.h"
 #include "chat_html.h"   // generated from src/chat.html by the Makefile
 #ifdef QUARRY_VISION
 #include "mtmd.h"
@@ -116,6 +117,20 @@ static void quiet_log(enum ggml_log_level level, const char *text, void *ud) { (
 static int eng_load(engine *e, const char *path, int n_ctx) {
     memset(e, 0, sizeof *e);
     e->n_ctx = n_ctx;
+    {   // tensor formats: say so up front if this build cannot run one of them
+        qg_file g;
+        if (qg_open(&g, path)) return -1;
+        int bad = -1, nbad = 0;
+        for (int j = 0; j < g.n_tensors; j++)
+            if (!q_type_runnable(g.tensors[j].type)) { if (bad < 0) bad = g.tensors[j].type; nbad++; }
+        qg_close(&g);
+        if (nbad) {
+            fprintf(stderr, "quarry: %d tensors of this model are %s (type %d), which this build cannot run.\n"
+                            "  Use a file in another quant (Q4_K_M, Q3_K_M, IQ*, ...), or build Quarry with llama.cpp's ggml (make, with vendor/llama.cpp built).\n",
+                    nbad, qg_type_name(bad), bad);
+            return -1;
+        }
+    }
     llama_backend_init();
     llama_log_set(quiet_log, NULL);
     struct llama_model_params mp = llama_model_default_params();
@@ -2530,7 +2545,11 @@ static void usage(void) {
             "  quarry run   -m model.gguf [-p prompt] [-n max_tokens] [--temp t] [-c ctx]\n"
             "  quarry serve -m model.gguf [--host 127.0.0.1] [--port 8090] [-c ctx]\n"
             "  quarry update [--force]   pull the latest version, rebuild, restart the service when idle\n"
-            "  models: Qwen3-MoE (qwen3moe), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
+            "  models: Qwen3.5/3.6 MoE (qwen35moe), Mellum 2 (mellum), Qwen3 MoE (qwen3moe), LFM2 MoE (lfm2moe),\n"
+            "          Laguna (laguna), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
+            "  quants: all GGUF types (Q2_K..Q8_0, IQ1_S..IQ4_XS, TQ1_0/TQ2_0, MXFP4, F16/BF16, ...);\n"
+            "          Q3_K..Q6_K, Q4_0/Q4_1/Q5_0/Q8_0 have Quarry's own kernels, the rest use ggml-cpu's\n"
+            "  QUARRY_MODEL_DIRS=dir1:dir2   more folders with GGUF files for the menu and quarry list\n"
             "  --skip 0.1   Inkling, lossy: skip experts not in RAM whose routing weight is < 10%% (faster, output changes)\n"
             "  --experts N  experts per token (default: 6 of 8 for Qwen3-Coder, all 8 otherwise; fewer = faster, lossy)\n\n"
             "env: QUARRY_CACHE_GB (RAM expert cache; default: sized from available RAM)  QUARRY_IO_THREADS (default 2)\n"
@@ -2839,17 +2858,7 @@ int main(int argc, char **argv) {
     {   // vision: --mmproj, QUARRY_MMPROJ, or an mmproj*.gguf next to the model (Qwen3.5/3.6)
         char found[4096] = "";
         const char *mp = mmproj ? mmproj : getenv("QUARRY_MMPROJ");
-        if (!mp && e.q35 && !e.qm.c.mellum) {
-            char dir[4096];
-            snprintf(dir, sizeof dir, "%s", model);
-            char *sl = strrchr(dir, '/');
-            if (sl) *sl = 0; else strcpy(dir, ".");
-            char cmdl[4200];
-            snprintf(cmdl, sizeof cmdl, "ls -1 '%s'/mmproj*.gguf '%s'/*mmproj*.gguf 2>/dev/null | head -1", dir, dir);
-            FILE *pf = popen(cmdl, "r");
-            if (pf) { if (fgets(found, sizeof found, pf)) found[strcspn(found, "\n")] = 0; pclose(pf); }
-            if (found[0]) mp = found;
-        }
+        if (!mp && e.q35 && !e.qm.c.mellum && !quarry_find_mmproj(model, found, sizeof found)) mp = found;
         if (mp && *mp && strcmp(mp, "none")) {
             struct mtmd_context_params cp = mtmd_context_params_default();
             cp.use_gpu = false;

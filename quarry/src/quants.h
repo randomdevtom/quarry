@@ -128,3 +128,26 @@ int kq_supported(int type);
 void kq_xs(const block_q8_K *x, int n, float *xs);
 void kq_matmul(int type, const uint8_t *base, uint64_t rb, int rows, int cols, int T,
                const block_q8_K *const *x, const float *const *xs, float *Y, int ldy);
+
+// ---- every other GGML type: IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS,
+// Q2_K, Q5_1, TQ1_0/TQ2_0, MXFP4/NVFP4, Q1_0/Q2_0, BF16, F8_E4M3, ... run through ggml-cpu's own
+// kernels (main build: QUARRY_GGML; tests and tools built without ggml stop with a message).
+// A gq_in holds one input vector's activations, quantized on demand into the format each
+// kernel takes (q8_K reuses the caller's own q8_K buffer).
+#define GQ_SLOTS 4
+typedef struct {
+    const float *x;
+    int n, nv;
+    int vdt[GQ_SLOTS];
+    const void *act[GQ_SLOTS];
+} gq_in;
+int gq_supported(int type);   // ggml-cpu has a dot product for it (0 without ggml)
+static inline void gq_reset(gq_in *g, const float *x, int n) { g->x = x; g->n = n; g->nv = 0; }
+// get ready for rows of `type` (call before the parallel loop); qk/have_k: the caller's q8_K
+// buffer for this vector and whether it is filled (it is filled here when the kernel wants q8_K)
+void gq_need(gq_in *g, int type, block_q8_K *qk, int *have_k);
+float gq_dot(const gq_in *g, int type, int n, const void *row);
+int gq_dequant(int type, const void *x, float *y, int64_t n);   // -1 if not possible
+
+// a tensor type this build can run (Quarry's kernels, or ggml-cpu's in the main build)
+int q_type_runnable(int type);

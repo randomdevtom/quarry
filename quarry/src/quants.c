@@ -1,8 +1,12 @@
 #include "quants.h"
+#include "qgguf.h"
 
 #include <immintrin.h>
 #include <math.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
 
 float fp16_to_fp32(uint16_t h) { return _cvtsh_ss(h); }
 
@@ -549,7 +553,7 @@ int dequant_row(int type, const void *x, float *y, int64_t n) {
     case 14: dequant_row_q6_K(x, y, n); return 0;
     case GT_Q4_KR: dequant_row_q4_KR(x, y, n); return 0;
     }
-    return -1;
+    return gq_dequant(type, x, y, n);   // any other GGML type
 }
 
 void quantize_row_a32(const float *x, act32 a, int64_t n) {
@@ -1051,4 +1055,121 @@ void kq_matmul(int type, const uint8_t *base, uint64_t rb, int rows, int cols, i
             } else kq_tile(type, rw, nr, cols, nt, x + t, xs + t, o, ldy);
         }
     }
+}
+
+// ---------------------------------------------------------------- other GGML types (ggml-cpu)
+
+#ifdef QUARRY_GGML
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#define GQ_NT 64
+static pthread_once_t gq_once = PTHREAD_ONCE_INIT;
+static ggml_vec_dot_t gq_vd[GQ_NT];
+static ggml_from_float_t gq_from[GQ_NT];
+static ggml_to_float_t gq_to[GQ_NT];
+static int gq_vt[GQ_NT];
+static void gq_init(void) {
+    ggml_cpu_init();
+    for (int t = 0; t < GQ_NT && t < GGML_TYPE_COUNT; t++) {
+        const struct ggml_type_traits *tr = ggml_get_type_traits(t);
+        if (!tr || !tr->type_size) continue;
+        gq_to[t] = tr->to_float;
+        const struct ggml_type_traits_cpu *c = ggml_get_type_traits_cpu(t);
+        if (!c) continue;
+        gq_vd[t] = c->vec_dot;
+        gq_vt[t] = c->vec_dot_type;
+        gq_from[t] = c->from_float;
+    }
+}
+
+int gq_supported(int type) {
+    pthread_once(&gq_once, gq_init);
+    if (type < 0 || type >= GQ_NT || !gq_vd[type]) return 0;
+    const int v = gq_vt[type];
+    return v == GGML_TYPE_F32 || v == GGML_TYPE_Q8_K || (v >= 0 && v < GQ_NT && gq_from[v]);
+}
+
+// buffers for quantized activations, one per (owner, format): owners are the callers' q8_K
+// buffers, which live as long as their scratch
+typedef struct { const void *key; int vdt; void *buf; size_t cap; } gq_buf;
+static gq_buf *gq_pool;
+static int gq_npool, gq_cappool;
+static pthread_mutex_t gq_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *gq_buffer(const void *key, int vdt, size_t need) {
+    pthread_mutex_lock(&gq_mu);
+    gq_buf *b = NULL;
+    for (int i = 0; i < gq_npool; i++)
+        if (gq_pool[i].key == key && gq_pool[i].vdt == vdt) { b = &gq_pool[i]; break; }
+    if (!b) {
+        if (gq_npool == gq_cappool) gq_pool = realloc(gq_pool, sizeof *gq_pool * (gq_cappool = gq_cappool ? gq_cappool * 2 : 64));
+        b = &gq_pool[gq_npool++];
+        *b = (gq_buf){key, vdt, NULL, 0};
+    }
+    if (b->cap < need) {
+        free(b->buf);
+        if (posix_memalign(&b->buf, 64, need)) { fprintf(stderr, "quarry: out of memory\n"); exit(1); }
+        b->cap = need;
+    }
+    void *p = b->buf;
+    pthread_mutex_unlock(&gq_mu);
+    return p;
+}
+
+void gq_need(gq_in *g, int type, block_q8_K *qk, int *have_k) {
+    if (!gq_supported(type)) {
+        fprintf(stderr, "quarry: no kernel for tensor type %s (%d)\n", qg_type_name(type), type);
+        exit(1);
+    }
+    const int v = gq_vt[type];
+    for (int i = 0; i < g->nv; i++)
+        if (g->vdt[i] == v) return;
+    const void *act;
+    if (v == GGML_TYPE_F32) act = g->x;
+    else if (v == GGML_TYPE_Q8_K) {   // the same layout as Quarry's own block_q8_K
+        if (!*have_k) { quantize_row_q8_K(g->x, qk, g->n); *have_k = 1; }
+        act = qk;
+    } else {
+        void *b = gq_buffer(qk, v, ggml_row_size(v, g->n));
+        gq_from[v](g->x, b, g->n);
+        act = b;
+    }
+    if (g->nv < GQ_SLOTS) { g->vdt[g->nv] = v; g->act[g->nv] = act; g->nv++; }
+}
+
+float gq_dot(const gq_in *g, int type, int n, const void *row) {
+    const int v = gq_vt[type];
+    const void *act = NULL;
+    for (int i = 0; i < g->nv; i++)
+        if (g->vdt[i] == v) { act = g->act[i]; break; }
+    if (!act) { fprintf(stderr, "quarry: activations for type %d were not prepared\n", type); exit(1); }
+    float s = 0;
+    gq_vd[type](n, &s, 0, row, 0, act, 0, 1);
+    return s;
+}
+
+int gq_dequant(int type, const void *x, float *y, int64_t n) {
+    pthread_once(&gq_once, gq_init);
+    if (type < 0 || type >= GQ_NT || !gq_to[type]) return -1;
+    gq_to[type](x, y, n);
+    return 0;
+}
+#else
+int gq_supported(int type) { (void)type; return 0; }
+void gq_need(gq_in *g, int type, block_q8_K *qk, int *have_k) {
+    (void)g; (void)qk; (void)have_k;
+    fprintf(stderr, "quarry: tensor type %s (%d) needs the main build (with ggml)\n", qg_type_name(type), type);
+    exit(1);
+}
+float gq_dot(const gq_in *g, int type, int n, const void *row) { (void)g; (void)type; (void)n; (void)row; return 0; }
+int gq_dequant(int type, const void *x, float *y, int64_t n) { (void)type; (void)x; (void)y; (void)n; return -1; }
+#endif
+
+int q_type_runnable(int type) {
+    switch (type) {
+    case GT_F32: case GT_F16: case GT_Q4_0: case GT_Q4_1: case GT_Q5_0: case GT_Q8_0:
+    case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: return 1;
+    }
+    return gq_supported(type);
 }
