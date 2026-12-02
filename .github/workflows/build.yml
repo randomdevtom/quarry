@@ -20,7 +20,8 @@ jobs:
           F: -O2 -march=icelake-client -fopenmp -Wall
         run: |
           make build/quarry-bench build/quarry-info src/chat_html.h CFLAGS="$F"
-          CORE="src/qgguf.c src/quants.c src/model.c src/experts.c src/inkling.c src/qwen35.c"
+          CORE="src/qgguf.c src/quants.c src/model.c src/experts.c src/inkling.c src/qwen35.c src/lfm2.c src/laguna.c src/gpu.c"
+          gcc $F -c src/launch.c -o build/launch.o   # menu and model store (no libllama needed)
           gcc $F $CORE tests/test_quants.c -o build/test_quants -lm -lpthread
           gcc $F $CORE tests/test_forward.c -o build/test_forward -lm -lpthread
           gcc $F $CORE tests/test_q35.c -o build/test_q35 -lm -lpthread
