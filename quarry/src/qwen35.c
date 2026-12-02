@@ -671,6 +671,7 @@ static void route_batch(const q35_layer *L, const float *XN, int T, const q35_cf
 }
 
 // ---------------- gated delta net (one token) ----------------
+static void conv_step(const q35_cfg *c, const q35_layer *L, float *cs, const float *qkv, float *cv);
 static void delta_net(q35_model *m, const q35_layer *L, int ri, const float *xn, float *out, scratch *s) {
     const q35_cfg *c = &m->c;
     qin q;
@@ -683,24 +684,10 @@ static void delta_net(q35_model *m, const q35_layer *L, int ri, const float *xn,
     // short causal conv over [3 previous inputs, current], then SiLU
     float *cs = m->conv + (size_t)ri * (c->n_conv - 1) * c->conv_dim;   // [tap][channel], oldest first
     float *cv = s->big;
-    const int nc = c->n_conv;
-    for (int ch = 0; ch < c->conv_dim; ch++) {
-        const float *w = L->conv_w + (size_t)ch * nc;
-        float acc = w[nc - 1] * qkv[ch];
-        for (int t = 0; t < nc - 1; t++) acc += w[t] * cs[(size_t)t * c->conv_dim + ch];
-        for (int t = 0; t < nc - 2; t++) cs[(size_t)t * c->conv_dim + ch] = cs[(size_t)(t + 1) * c->conv_dim + ch];
-        cs[(size_t)(nc - 2) * c->conv_dim + ch] = qkv[ch];
-        cv[ch] = siluf(acc);
-    }
+    // vectorized conv + SiLU + L2 norm of the q/k heads: the same code as the 2-token path, so
+    // speculative and plain decoding give the same numbers
+    conv_step(c, L, cs, qkv, cv);
     float *qv = cv, *kv = cv + c->key_dim, *vv = cv + 2 * c->key_dim;
-    // L2-normalize q and k per head: x / sqrt(sum x^2 + eps)
-    for (int h = 0; h < 2 * c->n_kh; h++) {
-        float *p = cv + (size_t)h * c->dk;
-        float ss = 0;
-        for (int i = 0; i < c->dk; i++) ss += p[i] * p[i];
-        const float r = 1.0f / sqrtf(ss + c->eps);
-        for (int i = 0; i < c->dk; i++) p[i] *= r;
-    }
     float *S = m->sp[ri];
     const float scale = 1.0f / sqrtf((float)c->dv);
     float *o = s->t1;   // qkv no longer needed
