@@ -1252,7 +1252,11 @@ static int pick(const char *title, const char *sub, int n, char **lab, char **hi
         if (lines) printf("\x1b[%dF\x1b[J", lines);
         lines = 0;
         printf("%s\n", title); lines++;
-        if (sub && *sub) { printf(D_ "%s" N_ "\n", sub); lines++; }
+        if (sub && *sub) {   // a description can span several lines: count them all, or the redraw drifts
+            printf(D_ "%s" N_ "\n", sub);
+            lines++;
+            for (const char *c = sub; *c; c++) lines += *c == '\n';
+        }
         printf("\n"); lines++;
         if (sel < top) top = sel;
         if (sel >= top + rows) top = sel - rows + 1;
@@ -1577,7 +1581,7 @@ static double meminfo_gb(const char *key) {
     return v;
 }
 
-static void cache_menu(void) {
+static int cache_menu(void) {
     char cur[64] = "", model[4096] = "", arch[48];
     conf_get("QUARRY_CACHE_GB", cur, sizeof cur);
     const double total = meminfo_gb("MemTotal"), avail = meminfo_gb("MemAvailable");
@@ -1591,7 +1595,7 @@ static void cache_menu(void) {
         printf("  this model's experts: %.1f GB (more cache than that does nothing)\n", ex);
     printf("  now: %s\n\n", cur[0] ? cur : "auto (sized from free RAM at start)");
     char in[64];
-    if (read_line("  GB for experts (a number, 'auto', or enter to keep): ", in, sizeof in) || !in[0]) return;
+    if (read_line("  GB for experts (a number, 'auto', or enter to keep): ", in, sizeof in) || !in[0]) return 0;
     if (!strcmp(in, "auto")) conf_set("QUARRY_CACHE_GB", NULL);
     else {
         char *end;
@@ -1599,7 +1603,7 @@ static void cache_menu(void) {
         if (*end || v < 0.5 || (total > 0 && v > total - 1)) {
             printf(R_ "  not a usable size: give 0.5 to %.0f GB" N_ "\n", total - 1);
             wait_enter();
-            return;
+            return 0;
         }
         char vs[32];
         snprintf(vs, sizeof vs, "%g", v);
@@ -1607,11 +1611,185 @@ static void cache_menu(void) {
         if (ex > 0 && v > ex) printf("  note: the model's experts are only %.1f GB\n", ex);
     }
     printf(G_ "  ✓ saved" N_ "\n");
+    return 1;
+}
+
+// ---------------------------------------------------------------- settings
+
+static void ctx_label(const char *v, char *o, size_t n) {
+    const long c = atol(v);
+    if (c >= 1024 && c % 1024 == 0) snprintf(o, n, "%ldk tokens", c / 1024);
+    else snprintf(o, n, "%s tokens", v);
+}
+
+static int ctx_menu(void) {
+    char cur[32] = "16384";
+    conf_get("QUARRY_CTX", cur, sizeof cur);
+    static const char *v[] = {"8192", "16384", "32768", "65536", "131072"};
+    char *lab[6], *hint[6], cl[32];
+    char lb[5][16];
+    int sel = 1;
+    for (int i = 0; i < 5; i++) {
+        snprintf(lb[i], sizeof lb[i], "%ldk", atol(v[i]) / 1024);
+        lab[i] = lb[i];
+        hint[i] = !strcmp(v[i], cur) ? "← now" : "";
+        if (!strcmp(v[i], cur)) sel = i;
+    }
+    lab[5] = "Other…"; hint[5] = "";
+    ctx_label(cur, cl, sizeof cl);
+    char sub[200];
+    snprintf(sub, sizeof sub, "  now %s. The longest chat the model can hold. Quarry sets RAM aside for it,\n"
+                              "  so a smaller context leaves more RAM for the expert cache (auto size).", cl);
+    const int k = pick(B_ "Context size" N_, sub, 6, lab, hint, sel, 0);
+    if (k < 0) return 0;
+    char in[32];
+    if (k < 5) snprintf(in, sizeof in, "%s", v[k]);
+    else {
+        if (read_line("  tokens (2048 to 262144, enter to keep): ", in, sizeof in) || !in[0]) return 0;
+        char *end;
+        const long c = strtol(in, &end, 10);
+        if (*end || c < 2048 || c > 262144) { printf(R_ "  not a usable size" N_ "\n"); wait_enter(); return 0; }
+    }
+    if (!strcmp(in, cur)) return 0;
+    conf_set("QUARRY_CTX", in);
+    printf(G_ "  ✓ saved" N_ "\n");
+    return 1;
+}
+
+static int vision_menu(void) {
+    char cur[4096] = "", model[4096] = "", found[4096] = "";
+    conf_get("QUARRY_MMPROJ", cur, sizeof cur);
+    const int off = !strcmp(cur, "none");
+    if (!cur[0] && conf_get("QUARRY_MODEL", model, sizeof model)) quarry_find_mmproj(model, found, sizeof found);
+    const char *proj = off ? "" : cur[0] ? cur : found;
+    struct stat sb;
+    char h_on[200] = "", sub[300];
+    if (proj[0] && !stat(proj, &sb)) snprintf(h_on, sizeof h_on, "lets the model see images (%.1f GB of RAM)", sb.st_size / 1e9);
+    else snprintf(h_on, sizeof h_on, "no vision projector found for this model");
+    snprintf(sub, sizeof sub, "  now %s", off ? "off" : proj[0] ? "on" : "on, but no projector for this model");
+    char *lab[] = {"On", "Off"}, *hint[] = {h_on, "frees that RAM; images get a short note instead"};
+    const int k = pick(B_ "Vision" N_, sub, 2, lab, hint, off, 0);
+    if (k < 0 || k == off) return 0;
+    if (k == 1) conf_set("QUARRY_MMPROJ", "none");
+    else conf_set("QUARRY_MMPROJ", NULL);   // auto: the projector that matches the model
+    printf(G_ "  ✓ saved" N_ "\n");
+    return 1;
+}
+
+static int port_menu(void) {
+    char in[32];
+    printf("\n" B_ "  Port" N_ "\n  now %d. Apps that use Quarry (openLLinuxM, opencode, Cinder) must be told the new one.\n\n", conf_port());
+    if (read_line("  port (1024 to 65535, enter to keep): ", in, sizeof in) || !in[0]) return 0;
+    char *end;
+    const long v = strtol(in, &end, 10);
+    if (*end || v < 1024 || v > 65535) { printf(R_ "  not a usable port" N_ "\n"); wait_enter(); return 0; }
+    if (v == conf_port()) return 0;
+    conf_set("QUARRY_PORT", in);
+    printf(G_ "  ✓ saved" N_ "\n");
+    return 1;
+}
+
+static int prefix_menu(void) {
+    char cur[32] = "", in[32];
+    conf_get("QUARRY_PREFIX_MB", cur, sizeof cur);
+    printf("\n" B_ "  Prompt cache on disk" N_ "\n"
+           "  Saved system prompts, so an app's prompt is read once instead of on every request.\n"
+           "  now %s MB (0 turns it off)\n\n", cur[0] ? cur : "3000");
+    if (read_line("  MB on disk (enter to keep): ", in, sizeof in) || !in[0]) return 0;
+    char *end;
+    const long v = strtol(in, &end, 10);
+    if (*end || v < 0) { printf(R_ "  not a usable size" N_ "\n"); wait_enter(); return 0; }
+    if (v == 0) conf_set("QUARRY_PREFIX_DIR", "");
+    else { conf_set("QUARRY_PREFIX_DIR", NULL); conf_set("QUARRY_PREFIX_MB", in); }
+    printf(G_ "  ✓ saved" N_ "\n");
+    return 1;
+}
+
+// automatic updates: the quarry-update timer (the same units install.sh writes), checked hourly;
+// an update restarts the server only when it is idle
+static int autoupd_on(void) {
+    char *av[] = {"systemctl", "--user", "is-enabled", "-q", "quarry-update.timer", NULL};
+    return have_systemd() && run_argv(av, 1) == 0;
+}
+
+static int autoupd_set(int on) {
+    if (!have_systemd()) { printf(R_ "  automatic updates need systemd; update by hand with: quarry update" N_ "\n"); wait_enter(); return -1; }
+    if (on) {
+        char exe[4096], sh[4200], up[4096], dir[4096];
+        self_exe(exe, sizeof exe);
+        for (int i = 0; i < 3; i++) { char *sl = strrchr(exe, '/'); if (sl) *sl = 0; }   // <root>/quarry/build/quarry
+        snprintf(sh, sizeof sh, "%s/install.sh", exe);
+        if (!is_file(sh)) { printf(R_ "  no install.sh at %s: this copy wasn't installed from the repo" N_ "\n", sh); wait_enter(); return -1; }
+        unit_path(up, sizeof up);
+        snprintf(dir, sizeof dir, "%s", up);
+        *strrchr(dir, '/') = 0;
+        mkdirs(dir);
+        char path[4200];
+        snprintf(path, sizeof path, "%s/quarry-update.service", dir);
+        FILE *f = fopen(path, "w");
+        if (!f) return -1;
+        fprintf(f, "[Unit]\nDescription=Quarry update check\nAfter=network-online.target\n\n[Service]\nType=oneshot\nNice=10\n"
+                   "ExecStart=/usr/bin/env bash \"%s\" --update\n", sh);
+        fclose(f);
+        snprintf(path, sizeof path, "%s/quarry-update.timer", dir);
+        if (!(f = fopen(path, "w"))) return -1;
+        fprintf(f, "[Unit]\nDescription=Check for Quarry updates every hour\n\n[Timer]\nOnBootSec=15min\nOnUnitActiveSec=1h\n"
+                   "RandomizedDelaySec=10min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n");
+        fclose(f);
+        char *rl[] = {"systemctl", "--user", "daemon-reload", NULL};
+        run_argv(rl, 1);
+    }
+    char *av[] = {"systemctl", "--user", on ? "enable" : "disable", "-q", "--now", "quarry-update.timer", NULL};
+    return run_argv(av, 1);
+}
+
+static void autoupd_menu(void) {
+    const int on = autoupd_on();
+    char *lab[] = {"On", "Off"};
+    char *hint[] = {"check every hour; restart the server only when it's idle", "update by hand: Update Quarry, or quarry update"};
+    const int k = pick(B_ "Automatic updates" N_, on ? "  now on" : "  now off", 2, lab, hint, !on, 0);
+    if (k < 0 || k == !on) return;
+    if (!autoupd_set(k == 0)) printf(G_ "  ✓ automatic updates %s" N_ "\n", k == 0 ? "on" : "off");
+}
+
+static void settings_menu(void) {
+    int changed = 0, sel = 0;
+    for (;;) {
+        char cache[64], ctx[32] = "16384", ctxl[32], mm[4096] = "", pre[32] = "", pdir[8] = "x";
+        if (!conf_get("QUARRY_CACHE_GB", cache, sizeof cache)) snprintf(cache, sizeof cache, "auto (from free RAM)");
+        else strncat(cache, " GB", sizeof cache - strlen(cache) - 1);
+        conf_get("QUARRY_CTX", ctx, sizeof ctx);
+        ctx_label(ctx, ctxl, sizeof ctxl);
+        conf_get("QUARRY_MMPROJ", mm, sizeof mm);
+        conf_get("QUARRY_PREFIX_MB", pre, sizeof pre);
+        const int pre_off = conf_get("QUARRY_PREFIX_DIR", pdir, sizeof pdir) && !pdir[0];
+        char h_pre[64], h_port[32];
+        if (pre_off) snprintf(h_pre, sizeof h_pre, "off");
+        else snprintf(h_pre, sizeof h_pre, "%s MB", pre[0] ? pre : "3000");
+        snprintf(h_port, sizeof h_port, "%d", conf_port());
+        char *lab[] = {"Expert cache", "Context size", "Vision", "Port", "Prompt cache on disk", "Automatic updates", "Back"};
+        char *hint[] = {cache, ctxl, !strcmp(mm, "none") ? "off" : "on", h_port, h_pre,
+                        autoupd_on() ? "on (hourly)" : "off", changed ? "and apply" : ""};
+        const int k = pick(A_ B_ "Settings" N_, "  saved in ~/.config/quarry/quarry.env; the server uses them after a restart", 7, lab, hint, sel, 0);
+        if (k < 0 || k == 6) break;
+        sel = k;
+        switch (k) {
+        case 0: changed |= cache_menu(); break;
+        case 1: changed |= ctx_menu(); break;
+        case 2: changed |= vision_menu(); break;
+        case 3: changed |= port_menu(); break;
+        case 4: changed |= prefix_menu(); break;
+        case 5: autoupd_menu(); break;   // takes effect right away, no restart
+        }
+    }
+    if (!changed) return;
     srv_t st = server_status();
-    if (st.state && yes_no("Restart the server to use it now?", st.state == 1)) {
+    if (!st.state) return;   // used on the next start
+    if (st.state == 2) printf(A_ "  Quarry is answering a request right now: restarting stops it." N_ "\n");
+    if (yes_no("Restart the server to use the new settings now?", st.state == 1)) {
         server_ctl("restart");
         wait_ready();
-    }
+    } else printf("  they apply the next time the server starts\n");
 }
 
 // an app that uses Quarry's API: asked for, never started on its own
@@ -1668,11 +1846,12 @@ int quarry_menu(void) {
         else snprintf(state, sizeof state, D_ "○ stopped" N_);
         char title[600];
         snprintf(title, sizeof title, A_ B_ "Quarry" N_ "  %s", state);
-        char h_model[300], h_cache[128], h_srv[64];
+        char h_model[300], h_cache[160], h_srv[64], ctx[32] = "16384";
         snprintf(h_model, sizeof h_model, "%s", mlabel);
-        snprintf(h_cache, sizeof h_cache, "%s of RAM for experts", cache);
+        conf_get("QUARRY_CTX", ctx, sizeof ctx);
+        snprintf(h_cache, sizeof h_cache, "expert cache %s · context %ldk · port %d", cache, atol(ctx) / 1024, conf_port());
         snprintf(h_srv, sizeof h_srv, "%s", st.state ? "stop it and free the RAM" : "serve the model in the background");
-        char *lab[] = {"Chat", "Model", "Launch an app…", "Expert cache", st.state ? "Stop server" : "Start server", "Update Quarry", "Quit"};
+        char *lab[] = {"Chat", "Model", "Launch an app…", "Settings", st.state ? "Stop server" : "Start server", "Update Quarry", "Quit"};
         char *hint[] = {"talk to the model here", h_model, "openLLinuxM, opencode, chat in the browser", h_cache, h_srv,
                         "pull the latest version and rebuild", ""};
         int k = pick(title, NULL, 7, lab, hint, 0, 0);
@@ -1684,7 +1863,7 @@ int quarry_menu(void) {
         case 0: chat(); break;
         case 1: models_menu(); break;
         case 2: apps_menu(); break;
-        case 3: cache_menu(); break;
+        case 3: settings_menu(); break;
         case 4:
             if (st.state) {
                 if (st.state == 2 && !yes_no("Quarry is answering a request right now. Stop it anyway?", 0)) break;

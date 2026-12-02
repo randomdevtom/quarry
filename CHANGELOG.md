@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- menu: Settings (expert cache, context size, vision on/off, port, prompt cache on disk,
+  automatic updates on/off), with one restart prompt when you leave; menu descriptions that
+  span several lines no longer leave copies of the title behind
+- server: every response says `Connection: close`, so clients don't reuse a connection Quarry
+  has closed ("server closed idle connection")
 - every GGUF quant type: IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS, Q2_K,
   Q5_1, TQ1_0/TQ2_0, MXFP4/NVFP4, BF16, ... run through ggml-cpu's kernels (Quarry's own kernels
   stay for Q3_K..Q6_K and Q4_0/Q4_1/Q5_0/Q8_0), on all architectures; qwen3moe no longer reads

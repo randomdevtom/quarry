@@ -183,8 +183,9 @@ Settings: `--port`, `--ctx`, `--cache GB|auto`, `--models-dir` (also as `--name=
 and link (models and the build stay).
 
 Afterwards, `quarry` opens the menu: chat, models (`quarry pull NAME` gets more from the Ollama
-library or Hugging Face, and models your Ollama already has are picked up), the expert cache
-size, the server, and apps such as openLLinuxM.
+library or Hugging Face, and models your Ollama already has are picked up), settings (expert
+cache, context size, vision, port, prompt cache, automatic updates), the server, and apps such
+as openLLinuxM.
 
 To build by hand instead: gcc with AVX-512 VNNI and OpenMP, plus libllama (tokenizer only;
 `vendor/llama.cpp` is used when built), then `cd quarry && make`.

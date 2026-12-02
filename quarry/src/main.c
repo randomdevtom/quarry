@@ -2070,7 +2070,7 @@ static void send_last_job(engine *e, int fd, int running) {
     char hdr[256];
     if (!id[0] || !e->job_q) {
         const char *b = "{\"error\":\"no job\"}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s", strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s", strlen(b), b);
         send_all(fd, hdr, n);
         return;
     }
@@ -2079,7 +2079,7 @@ static void send_last_job(engine *e, int fd, int running) {
     json_escape(e->job_q, eq, lq * 6 + 16);
     char *b = malloc(strlen(eq) + 160);
     int bl = sprintf(b, "{\"id\":\"%s\",\"done\":%s,\"question\":\"%s\"}", id, running ? "false" : "true", eq);
-    int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
+    int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
     send_all(fd, hdr, n);
     send_all(fd, b, bl);
     free(eq); free(b);
@@ -2116,7 +2116,7 @@ static int serve_poll(req_ctx *r) {
         if (!strncmp(path, "/v1/cancel", 10)) {
             const char *id = strstr(path, "id=");
             if (!id || !r->job[0] || !strcmp(id + 3, r->job)) r->cancelled = 1;
-            const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            const char *resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
             send(c, resp, strlen(resp), MSG_NOSIGNAL);
             close(c);
         } else if (!strcmp(path, "/v1/job?last=1") && r->job[0]) {
@@ -2135,7 +2135,7 @@ static int serve_poll(req_ctx *r) {
             size_t cap = strlen(ec) + strlen(er) + 256;
             char *body = malloc(cap), hdr[256];
             int bl = snprintf(body, cap, "{\"id\":\"%s\",\"done\":false,\"content\":\"%s\",\"reasoning\":\"%s\"}", r->job, ec, er);
-            int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
+            int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
             send_all(c, hdr, hn);
             send_all(c, body, bl);
             free(ec); free(er); free(body);
@@ -2270,21 +2270,21 @@ static void handle(engine *e, int fd) {
     const char *cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n";
     char hdr[512];
     if (!strcmp(method, "OPTIONS")) {
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 204 No Content\r\n%sContent-Length: 0\r\n\r\n", cors);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 204 No Content\r\nConnection: close\r\n%sContent-Length: 0\r\n\r\n", cors);
         send_all(fd, hdr, n);
     } else if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/chat"))) {
         // built-in chat page (src/chat.html)
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: %u\r\n\r\n", src_chat_html_len);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: %u\r\n\r\n", src_chat_html_len);
         send_all(fd, hdr, n);
         send_all(fd, (const char *)src_chat_html, src_chat_html_len);
     } else if (!strcmp(path, "/health")) {
         const char *b = "{\"status\":\"ok\"}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     } else if (!strncmp(path, "/v1/cancel", 10)) {
         // nothing running (a cancel during a generation is taken by serve_poll)
         const char *b = "{\"ok\":true}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     } else if (!strcmp(path, "/v1/job?last=1")) {
         send_last_job(e, fd, 0);
@@ -2293,7 +2293,7 @@ static void handle(engine *e, int fd) {
         const char *id = strstr(path, "id=");
         if (!id || !e->job_content || strcmp(id + 3, e->job_id)) {
             const char *b = "{\"error\":\"unknown job\"}";
-            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
+            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
             send_all(fd, hdr, n);
         } else {
             size_t lc = strlen(e->job_content), lr = strlen(e->job_reason);
@@ -2305,7 +2305,7 @@ static void handle(engine *e, int fd) {
             int bl = snprintf(b, cap, "{\"id\":\"%s\",\"done\":true,\"finish_reason\":\"%s\",\"content\":\"%s\",\"reasoning\":\"%s\","
                               "\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}",
                               e->job_id, e->job_finish, ec, er, e->job_prompt_tokens, e->job_t_prompt, e->job_gen_tokens, e->job_t_gen);
-            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
+            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
             send_all(fd, hdr, n);
             send_all(fd, b, bl);
             free(ec); free(er); free(b);
@@ -2326,12 +2326,12 @@ static void handle(engine *e, int fd) {
             experts_cache_gb(es),
             h + mi ? (double)h / (h + mi) : 0, bytes_read(e) / 1e9, spec ? "true" : "false", acc,
             e->mctx ? "true" : "false", now() - e->t_active, e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen);
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
         send_all(fd, hdr, n);
         send_all(fd, b, bl);
     } else if (!strcmp(path, "/v1/models")) {
         const char *b = "{\"object\":\"list\",\"data\":[{\"id\":\"quarry\",\"object\":\"model\",\"owned_by\":\"local\"}]}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     } else if (!strcmp(path, "/v1/chat/completions") && body) {
         const char *roles[256], *contents[256], *tcalls[256];
@@ -2386,7 +2386,7 @@ static void handle(engine *e, int fd) {
             snprintf(e->job_running, sizeof e->job_running, "%s", rc.job);
         }
         if (stream) {
-            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%s\r\n", cors);
+            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%s\r\n", cors);
             send_all(fd, hdr, n);
         }
         e->t_active = now();
@@ -2412,7 +2412,7 @@ static void handle(engine *e, int fd) {
             }
             char out[128];
             const int bl = snprintf(out, sizeof out, "{\"prefilled\":%d}", done);
-            const int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
+            const int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
             if (!stream) { send_all(fd, hdr, hn); send_all(fd, out, bl); }
             else send_all(fd, "data: [DONE]\n\n", 14);
             free(rc.acc); free(prompt);
@@ -2487,7 +2487,7 @@ static void handle(engine *e, int fd) {
                              "\"total_tokens\":%d}}",
                              rc.id, esc, resc, calls ? ",\"tool_calls\":" : "", calls ? calls : "", finish,
                              st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens);
-            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
+            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
             send_all(fd, hdr, n);
             send_all(fd, resp, bl);
             free(esc); free(resc); free(resp); free(ctext);
@@ -2499,7 +2499,7 @@ static void handle(engine *e, int fd) {
         for (int i = 0; i < nm; i++) { free((void *)roles[i]); free((void *)contents[i]); }
     } else {
         const char *b = "{\"error\":\"not found\"}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     }
     free(buf);
