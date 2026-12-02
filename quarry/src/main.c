@@ -29,6 +29,7 @@
 #include "model.h"
 #include "qwen35.h"
 #include "gpu.h"
+#include "launch.h"
 #include "chat_html.h"   // generated from src/chat.html by the Makefile
 #ifdef QUARRY_VISION
 #include "mtmd.h"
@@ -37,7 +38,7 @@
 
 // images of the current request (decoded data URLs), in prompt order; content_text() puts a
 // media marker in the text where each one goes
-#define MAX_IMGS 8
+#define MAX_IMGS 32
 static unsigned char *g_img[MAX_IMGS];
 static size_t g_img_len[MAX_IMGS];
 static int g_nimg;
@@ -89,6 +90,7 @@ typedef struct {
     int last_prompt, last_gen;         // last request: tokens and seconds (for /v1/stats)
     double last_t_prompt, last_t_gen;
     long n_requests;
+    double t_active;                   // when the last request finished (or the server started): idle_s in /v1/stats
     // server: connections that arrive during a generation wait here (handled after it), and the
     // last reply of a chat-page request is kept so the page can fetch it after losing the stream
     int listen_fd, pend_fd[32], n_pend;
@@ -498,6 +500,40 @@ static int pc_find(engine *e, const int *toks, int n, char *best, size_t best_sz
     return best_n;
 }
 
+// QUARRY_TOOL_TOPK=k: prompt tokens inside tool results (<tool_response> blocks: file contents,
+// command output) are read with only the top k experts, except the last 256 tokens of each
+// block, which the model is most likely to act on. The model's and the user's own text keep
+// all of them. Returns per-token marks (free them), or NULL when off.
+#define LITE_TAIL 256
+static uint8_t *lite_marks(engine *e, const int *toks, int n) {
+    static int k = -1;
+    if (k < 0) k = getenv("QUARRY_TOOL_TOPK") ? atoi(getenv("QUARRY_TOOL_TOPK")) : 0;
+    if (!e->q35 || k <= 0) return NULL;
+    uint8_t *f = calloc(n, 1);
+    char win[128];
+    int wl = 0, inside = -1;
+    for (int i = 0; i < n; i++) {
+        char p[64];
+        int pl = llama_token_to_piece(e->vocab, toks[i], p, sizeof p - 1, 0, true);
+        if (pl < 0) pl = 0;
+        if (wl + pl >= (int)sizeof win) {   // keep the last few characters: enough for a tag
+            const int keep = wl > 24 ? 24 : wl;
+            memmove(win, win + wl - keep, keep);
+            wl = keep;
+        }
+        if (wl + pl < (int)sizeof win) { memcpy(win + wl, p, pl); wl += pl; }
+        win[wl] = 0;
+        if (inside < 0 && strstr(win, "<tool_response>")) { inside = i + 1; wl = 0; }
+        else if (inside >= 0 && strstr(win, "</tool_response>")) {
+            for (int j = inside; j < i - LITE_TAIL; j++) f[j] = 1;
+            inside = -1;
+            wl = 0;
+        }
+    }
+    q35_lite_k = k;
+    return f;
+}
+
 // feed prompt tokens, reusing the KV of the longest common prefix
 static float *eng_prefill(engine *e, const int *toks, int n) {
     int common = 0;
@@ -811,7 +847,11 @@ static void eng_generate(engine *e, const char *prompt, int max_tokens, float te
     {
         n = tokenize_reuse(e, prompt, toks, e->n_ctx);
         if (n < 0 || n >= e->n_ctx - 8) { emit("[prompt too long]", ud); free(toks); return; }
+        uint8_t *lite = lite_marks(e, toks, n);
+        q35_lite = lite; q35_lite_n = lite ? n : 0;
         lg = eng_prefill(e, toks, n);
+        q35_lite = NULL; q35_lite_n = 0;
+        free(lite);
         if (!lg && quarry_abort) {   // cancelled while reading the prompt
             st->prompt_tokens = n; st->t_prompt = now() - t0;
             fprintf(stderr, "[cancelled during prompt processing: %d of %d tokens cached]\n", e->n_ctx_tokens, n);
@@ -1131,11 +1171,16 @@ static char *content_text(const char *v) {
             const char *u = *skip_ws(iu) == '{' ? json_get(iu, "url") : iu;
             char *url = u && *skip_ws(u) == '"' ? json_str(skip_ws(u), NULL) : NULL;
             const char *comma = url && !strncmp(url, "data:", 5) ? strchr(url, ',') : NULL;
-            if (comma && g_nimg < MAX_IMGS) {
+            if (comma && g_nimg < MAX_IMGS && g_eng && g_eng->mctx) {
                 g_img[g_nimg] = b64_decode(comma + 1, strlen(comma + 1), &g_img_len[g_nimg]);
                 g_nimg++;
                 out = realloc(out, strlen(out) + 16);
                 strcat(out, "<__media__>");
+            } else if (url) {   // no vision model loaded, or too many images: say so in the text
+                const char *note = g_eng && g_eng->mctx ? "[image not shown: too many images]"
+                                                        : "[image not shown: this model has no vision]";
+                out = realloc(out, strlen(out) + strlen(note) + 1);
+                strcat(out, note);
             }
             free(url);
         } else if (t && *skip_ws(t) == '"') {
@@ -1555,7 +1600,9 @@ static void put_arg_value(sbuf *b, const char *val, const char *type) {
 // LFM2 (the GGUF's template): BOS, tools listed as JSON in the system prompt ("List of tools:
 // [...]"), reasoning dropped from earlier assistant turns. Assistant tool calls in the history
 // are rendered the way the model writes them: <|tool_call_start|>[name(arg=value, ...)]<|tool_call_end|>
-static char *chat_lfm(const char **roles, const char **contents, const char **tcalls, int n, const char *tools) {
+// no_think: the request explicitly turned thinking off ("enable_thinking": false); the answer then
+// starts after an empty think block. Requests that say nothing keep LFM's default (it thinks).
+static char *chat_lfm(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int no_think) {
     sbuf b = {0};
     sb_put(&b, "<|startoftext|>");
     int i0 = 0;
@@ -1617,6 +1664,7 @@ static char *chat_lfm(const char **roles, const char **contents, const char **tc
         sb_put(&b, "<|im_end|>\n");
     }
     sb_put(&b, "<|im_start|>assistant\n");
+    if (no_think) sb_put(&b, "<think>\n</think>\n\n");
     return b.p;
 }
 
@@ -2258,11 +2306,11 @@ static void handle(engine *e, int fd) {
         int bl = snprintf(b, sizeof b,
             "{\"model\":\"%s\",\"arch\":\"%s\",\"n_ctx\":%d,\"ctx_used\":%d,\"cache_gb\":%.1f,"
             "\"cache_hit\":%.4f,\"ssd_gb\":%.2f,\"speculative\":%s,\"draft_accept\":%.4f,"
-            "\"vision\":%s,\"requests\":%ld,\"last\":{\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}}",
+            "\"vision\":%s,\"idle_s\":%.0f,\"requests\":%ld,\"last\":{\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}}",
             e->model_name, e->lag ? "laguna" : e->lfm ? "lfm2moe" : e->q35 ? (e->qm.c.mellum ? "mellum" : "qwen35moe") : e->ink ? "inkling2" : "qwen3moe", e->n_ctx, e->n_ctx_tokens,
             experts_cache_gb(es),
             h + mi ? (double)h / (h + mi) : 0, bytes_read(e) / 1e9, spec ? "true" : "false", acc,
-            e->mctx ? "true" : "false", e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen);
+            e->mctx ? "true" : "false", now() - e->t_active, e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen);
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
         send_all(fd, hdr, n);
         send_all(fd, b, bl);
@@ -2304,9 +2352,11 @@ static void handle(engine *e, int fd) {
         const char *ck = json_get(body, "chat_template_kwargs");
         if (ck && (v = json_get(ck, "enable_thinking"))) think = !strncmp(skip_ws(v), "true", 4);
         if ((v = json_get(body, "enable_thinking"))) think = !strncmp(skip_ws(v), "true", 4);
+        int no_think = (ck && (v = json_get(ck, "enable_thinking")) && !strncmp(skip_ws(v), "false", 5))
+                    || ((v = json_get(body, "enable_thinking")) && !strncmp(skip_ws(v), "false", 5));
         e->think = think;
         char *prompt = e->lag ? chat_lag(roles, contents, tcalls, nm, tools, think)
-                     : e->lfm ? chat_lfm(roles, contents, tcalls, nm, tools)
+                     : e->lfm ? chat_lfm(roles, contents, tcalls, nm, tools, no_think)
                      : e->ink ? chatml(roles, contents, nm)
                      : e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcalls, nm, tools, think)
                      : e->q35 ? chat_q35(roles, contents, tcalls, nm, tools, think)
@@ -2324,6 +2374,7 @@ static void handle(engine *e, int fd) {
             int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n%s\r\n", cors);
             send_all(fd, hdr, n);
         }
+        e->t_active = now();
         if (e->q35 && (v = json_get(body, "quarry_prefill")) && !strncmp(skip_ws(v), "true", 4)) {
             // type-ahead: read the prompt up to the last user message as typed so far, minus its
             // last word (still changing); nothing is generated
@@ -2363,8 +2414,10 @@ static void handle(engine *e, int fd) {
         e->last_prompt = st.prompt_tokens; e->last_gen = st.gen_tokens;
         e->last_t_prompt = st.t_prompt; e->last_t_gen = st.t_gen;
         e->n_requests++;
+        e->t_active = now();
         fprintf(stderr, "[req: %d msgs, %d prompt tok (%.1fs), %d gen tok, %.2f tok/s]\n", nm, st.prompt_tokens,
                 st.t_prompt, st.gen_tokens, st.gen_tokens / (st.t_gen > 0 ? st.t_gen : 1));
+        if (q35_lite_tokens) { fprintf(stderr, "[tool output read with %d experts: %llu tokens]\n", q35_lite_k, (unsigned long long)q35_lite_tokens); q35_lite_tokens = 0; }
         const char *finish = rc.cancelled ? "cancelled" : st.gen_tokens >= max_tokens ? "length" : "stop";
         if (rc.job[0]) {   // keep the reply for GET /v1/job
             snprintf(e->job_id, sizeof e->job_id, "%s", rc.job);
@@ -2447,6 +2500,7 @@ static int cmd_serve(engine *e, const char *host, int port) {
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 128)) { perror("bind"); return 1; }
     fprintf(stderr, "quarry: serving OpenAI-compatible API on http://%s:%d/v1\n", host, port);
     e->listen_fd = s;
+    e->t_active = now();
     for (;;) {
         int c;
         if (e->n_pend) {   // connections that arrived during the last generation, oldest first
@@ -2469,8 +2523,13 @@ static int cmd_serve(engine *e, const char *host, int port) {
 static void usage(void) {
     fprintf(stderr,
             "quarry - CPU MoE inference with an SSD-backed expert cache\n\n"
+            "  quarry                      the menu: chat, models, expert cache, server, apps\n"
+            "  quarry pull NAME            get a model from the Ollama library or Hugging Face (hf.co/user/repo:Q4_K_M)\n"
+            "  quarry list [--all] | rm NAME   models in ~/.quarry/models, ~/models and your Ollama\n"
+            "  -m takes a file or a model name; --cache-gb N sets the RAM expert cache (QUARRY_CACHE_GB)\n\n"
             "  quarry run   -m model.gguf [-p prompt] [-n max_tokens] [--temp t] [-c ctx]\n"
             "  quarry serve -m model.gguf [--host 127.0.0.1] [--port 8090] [-c ctx]\n"
+            "  quarry update [--force]   pull the latest version, rebuild, restart the service when idle\n"
             "  models: Qwen3-MoE (qwen3moe), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
             "  --skip 0.1   Inkling, lossy: skip experts not in RAM whose routing weight is < 10%% (faster, output changes)\n"
             "  --experts N  experts per token (default: 6 of 8 for Qwen3-Coder, all 8 otherwise; fewer = faster, lossy)\n\n"
@@ -2684,7 +2743,41 @@ static int cmd_debug_tools(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { usage(); return 1; }
+    if (argc < 2) {   // plain `quarry`: the menu (in a terminal)
+        if (isatty(0) && isatty(1)) return quarry_menu();
+        usage();
+        return 1;
+    }
+    if (!strcmp(argv[1], "menu")) return quarry_menu();
+    if (!strcmp(argv[1], "list") || !strcmp(argv[1], "ls")) return quarry_list(argc > 2 && !strcmp(argv[2], "--all"));
+    if (!strcmp(argv[1], "pull")) {
+        if (argc < 3) { fprintf(stderr, "usage: quarry pull NAME   (qwen3.6:35b-a3b, user/model:tag, hf.co/user/repo:Q4_K_M)\n"); return 1; }
+        int rc = 0;
+        for (int i = 2; i < argc; i++) rc |= quarry_pull(argv[i], NULL, 0);
+        return rc;
+    }
+    if (!strcmp(argv[1], "rm")) {
+        if (argc < 3) { fprintf(stderr, "usage: quarry rm NAME\n"); return 1; }
+        int rc = 0;
+        for (int i = 2; i < argc; i++) rc |= quarry_rm(argv[i]);
+        return rc;
+    }
+    if (!strcmp(argv[1], "update")) {   // pull, rebuild and restart (when idle) through the installer
+        char exe[4096], sh[4200];
+        ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (len <= 0) { perror("quarry update"); return 1; }
+        exe[len] = 0;
+        for (int up = 0; up < 3; up++) { char *sl = strrchr(exe, '/'); if (sl) *sl = 0; }   // <root>/quarry/build/quarry
+        snprintf(sh, sizeof sh, "%s/install.sh", exe);
+        if (access(sh, R_OK)) { fprintf(stderr, "quarry update: %s not found (update with git pull and make)\n", sh); return 1; }
+        char *av[8] = {"bash", sh, "--update", NULL};
+        int k = 3;
+        for (int i = 2; i < argc && k < 7; i++) av[k++] = argv[i];   // e.g. --force
+        av[k] = NULL;
+        execvp("bash", av);
+        perror("bash");
+        return 1;
+    }
     if ((!strcmp(argv[1], "render") && argc > 2) || (!strcmp(argv[1], "parse-tools") && argc > 3)) return cmd_debug_tools(argc, argv);
     const char *cmd = argv[1], *model = NULL, *prompt = NULL, *host = "127.0.0.1";
     int n = 1024, port = 8090, ctx = 4096;
@@ -2713,9 +2806,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--effort") && i + 1 < argc) effort = atof(argv[++i]);
         else if (!strcmp(argv[i], "--skip") && i + 1 < argc) setenv("QUARRY_SKIP", argv[++i], 1);
+        else if (!strcmp(argv[i], "--cache-gb") && i + 1 < argc) setenv("QUARRY_CACHE_GB", argv[++i], 1);
+        else if (argv[i][0] != '-' && !model) model = argv[i];   // quarry run qwen3.6:35b-a3b
         else { usage(); return 1; }
     }
     if (!model) { usage(); return 1; }
+    {   // a model name instead of a file: from the store, a local Ollama, or pulled now
+        static char rpath[4096], rmm[4096];
+        if (quarry_resolve(model, rpath, sizeof rpath, rmm, sizeof rmm)) return 1;
+        model = rpath;
+        if (rmm[0] && !mmproj && !getenv("QUARRY_MMPROJ")) mmproj = rmm;
+    }
     // idle compute threads must yield the CPU to the I/O threads (measured: +12%).
     // libgomp reads this before main(), so re-exec once with it set.
     if (!getenv("OMP_WAIT_POLICY")) {

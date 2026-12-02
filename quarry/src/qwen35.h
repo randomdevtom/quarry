@@ -45,6 +45,11 @@ typedef struct {
     int sect[4];                    // interleaved M-RoPE sections (Qwen3.5/3.6 vision), 0 if none
 } q35_cfg;
 
+// lighter prompt reading for tool output, see qwen35.c (QUARRY_TOOL_TOPK)
+extern const uint8_t *q35_lite;
+extern int q35_lite_n, q35_lite_k;
+extern uint64_t q35_lite_tokens;
+
 typedef struct q35_model {
     q35_cfg c;
     qg_file g;

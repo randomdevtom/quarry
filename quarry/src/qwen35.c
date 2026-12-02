@@ -2277,6 +2277,14 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
     mm(&L->wo, AO, NH * HD, T, b->R, D);
 }
 
+// lighter prompt reading for tool output (QUARRY_TOOL_TOPK): q35_lite[row] = 1 marks a prompt
+// token inside a tool result (file contents, command output); those use only the top
+// q35_lite_k experts, renormalized. Set by the caller for one prefill; rows from q35_pf_row0.
+const uint8_t *q35_lite;
+int q35_lite_n, q35_lite_k;
+static int q35_pf_row0;
+uint64_t q35_lite_tokens;   // stats: tokens read with fewer experts
+
 static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
     const q35_cfg *c = &m->c;
     const q35_layer *L = &m->layers[l];
@@ -2299,12 +2307,26 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
     q35_mp[0] += qnow() - tm; tm = qnow();
     // routing per token (router dots are parallel inside route(); tokens one after another)
     route_batch(L, b->XN, T, c, K, b->sel, b->wsel);
+    if (q35_lite && q35_lite_k > 0 && q35_lite_k < K) {
+        // tool-output tokens: keep the strongest experts (route_pick lists them best first)
+        const int kl = q35_lite_k;
+        for (int t = 0; t < T; t++) {
+            const int row = q35_pf_row0 + t;
+            if (row < 0 || row >= q35_lite_n || !q35_lite[row]) continue;
+            float *w = b->wsel + (size_t)t * K, s = 0;
+            for (int j = 0; j < kl; j++) s += w[j];
+            for (int j = 0; j < kl; j++) w[j] /= s;
+            for (int j = kl; j < K; j++) w[j] = 0;
+            if (l == 0) q35_lite_tokens++;
+        }
+    }
     memset(b->cnt, 0, NE * 4);
-    for (int i = 0; i < T * K; i++) b->cnt[b->sel[i]]++;
+    for (int i = 0; i < T * K; i++) if (b->wsel[i] != 0) b->cnt[b->sel[i]]++;
     b->off[0] = 0;
     for (int e = 0; e < NE; e++) b->off[e + 1] = b->off[e] + b->cnt[e];
     memset(b->cnt, 0, NE * 4);
     for (int i = 0; i < T * K; i++) {
+        if (b->wsel[i] == 0) continue;   // dropped (lighter tool-output reading)
         const int e = b->sel[i], at = b->off[e] + b->cnt[e]++;
         b->tok[at] = i / K;
         b->tokw[at] = b->wsel[i];
@@ -2362,6 +2384,7 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
 
 // returns 1 when the request was cancelled part way (the chunk's state is then incomplete)
 static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, int pos0) {
+    q35_pf_row0 = emb ? -1 : pos0;   // image chunks: rows are not token indexes
     const q35_cfg *c = &m->c;
     q35_pfbuf *b = pf_get(m);
     const int D = c->n_embd;

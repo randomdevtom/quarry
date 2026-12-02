@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- updates: `quarry update` (or `./install.sh --update`) pulls, rebuilds (llama.cpp only when its
+  pinned version changed) and restarts the service once it has been idle for 10 minutes; the
+  installer offers an hourly automatic check (systemd user timer). Clones with local changes
+  are left alone. `/v1/stats` reports `idle_s`
+- installer: a missing option value (`--model` with nothing after it) no longer stops with
+  "`$2: unbound variable`"; `curl ... | bash` works (it no longer fails on
+  "`BASH_SOURCE[0]: unbound variable`": it clones to `~/quarry` and asks its questions on the
+  terminal); `--name=value` options; ports, context and cache sizes are checked; a relative
+  `--model` path is made absolute for the service; `lfm2moe` and `laguna` models are accepted;
+  a model from an old config that is gone is skipped; refuses to run as root
 - New architecture: LFM2 MoE (`lfm2moe`, e.g. LFM2.5-8B-A1B): 13.7-14.1 tok/s generation and
   38 tok/s prompts on the test laptop (llama.cpp: 12.4 / 35.7), logits match llama.cpp.
   Its chat template, thinking, and tool calls in LFM's pythonic format

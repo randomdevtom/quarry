@@ -87,6 +87,9 @@ repo) next to the model, or pass `--mmproj`. Images go in OpenAI-style `image_ur
   (`QUARRY_IMAGE_TOKENS`, default 256), then ~20s to read it into the model
 - image tokens get Qwen's interleaved 3D (M-RoPE) positions
 - follow-up questions reuse the processed image (4s instead of 28s)
+- images also work inside tool results (an agent's `view_image`), up to 32 per request;
+  `/v1/stats` reports `"vision"`, and without a vision model an image becomes the note
+  `[image not shown: this model has no vision]`
 
 ### Mellum 2.1 12B-A2.5B Thinking (Q4_0, 7.0GB, `mellum`)
 
@@ -153,6 +156,15 @@ git clone https://github.com/randomdevtom/quarry && cd quarry
 ./install.sh
 ```
 
+or, without cloning first (it clones to `~/quarry`, or `QUARRY_DIR`, and runs from there):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/randomdevtom/quarry/main/install.sh | bash
+```
+
+Run it as your own user, not with sudo. It needs no environment variables: everything is an
+option (`./install.sh --help`).
+
 The installer:
 
 1. checks the CPU (AVX-512 VNNI), RAM and build tools, and prints the package command if any are missing
@@ -163,8 +175,13 @@ The installer:
 6. optionally shares the chat on your Tailscale tailnet (`tailscale serve`, HTTPS, tailnet only)
 7. optionally adds Quarry as a provider in opencode
 
-`./install.sh --yes` takes the defaults without asking. Other options: `--port`, `--ctx`,
-`--cache GB`, `--models-dir`, `--no-service`, `--tailscale`, `--opencode`. `./install.sh --uninstall`
+Updates: `quarry update` pulls the latest version, rebuilds, and restarts the service. The
+installer can also check hourly by itself (a systemd user timer; `--auto-update`,
+`--no-auto-update`). The service is restarted only after 10 minutes without requests, never in
+the middle of one, and a clone with local changes or its own commits is never touched.
+
+`./install.sh --yes` takes the defaults without asking. Other options (also as `--name=value`):
+`--port`, `--ctx`, `--cache GB|auto`, `--models-dir`, `--no-service`, `--tailscale`, `--opencode`. `./install.sh --uninstall`
 removes the service, config and link (models and the build stay).
 
 To build by hand instead: gcc with AVX-512 VNNI and OpenMP, plus libllama (tokenizer only;

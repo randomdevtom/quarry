@@ -26,9 +26,9 @@ all: build/quarry build/quarry-bench build/quarry-info
 src/chat_html.h: src/chat.html
 	xxd -i $< > $@
 
-build/quarry: $(CORE) src/main.c src/*.h src/chat_html.h
+build/quarry: $(CORE) src/main.c src/launch.c src/*.h src/chat_html.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(GPU_FLAGS) $(CORE) src/main.c -o $@ $(LDLIBS) $(LLAMA_LIBS)
+	$(CC) $(CFLAGS) $(GPU_FLAGS) $(CORE) src/launch.c src/main.c -o $@ $(LDLIBS) $(LLAMA_LIBS)
 
 build/quarry-bench: $(CORE) tools/quarry_bench.c src/*.h
 	@mkdir -p build
