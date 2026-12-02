@@ -40,6 +40,7 @@
 // images of the current request (decoded data URLs), in prompt order; content_text() puts a
 // media marker in the text where each one goes
 #define MAX_IMGS 32
+#define MAX_MSGS 4096   // messages per request (long agent sessions pass 256)
 static unsigned char *g_img[MAX_IMGS];
 static size_t g_img_len[MAX_IMGS];
 static int g_nimg;
@@ -963,11 +964,16 @@ static void eng_generate(engine *e, const char *prompt, int max_tokens, float te
     }
     st->gen_tokens = g;
     st->t_gen = now() - t0;
+    free(toks);
+}
+
+// the prompt state goes to the disk cache after the reply has been sent (at 30K context that is
+// ~600MB: written before [DONE], the client waited for it on every turn)
+static void eng_save_prompt_state(engine *e) {
     if (e->q35 && e->snap_pos >= 1024 && e->snap_pos != e->saved_pos && e->snap_delta == 0) {
         pc_save_state(e, e->ctx_tokens, e->snap_pos, e->snap);
         e->saved_pos = e->snap_pos;
     }
-    free(toks);
 }
 
 static char *chat_q35(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
@@ -1055,6 +1061,7 @@ static int cmd_run(engine *e, const char *prompt, int n, float temp) {
         e->show_thinking = 1;
         memset(q35_prof, 0, sizeof q35_prof);
         eng_generate(e, p, n, temp, 0.9f, emit_cli, &acc, &st);
+        eng_save_prompt_state(e);
         e->show_thinking = 0;
         fprintf(stderr, "\n[%d prompt tokens %.1fs | %d tokens %.2f tok/s]\n", st.prompt_tokens, st.t_prompt,
                 st.gen_tokens, st.gen_tokens / (st.t_gen > 0 ? st.t_gen : 1));
@@ -1966,6 +1973,20 @@ static char *parse_tool_calls_lfm(const char *text, long id, size_t *content_len
     return out.p;
 }
 
+// end of a <parameter=...> value: the first </parameter> that is followed (after whitespace) by
+// the next <parameter=, by </function> or by the end of the call. A </parameter> inside the value
+// (an agent editing a template or this parser) does not end it.
+static const char *param_end(const char *vs, const char *lim) {
+    const char *first = NULL;
+    for (const char *q = vs; (q = strstr(q, "</parameter>")) && q < lim; q += 12) {
+        if (!first) first = q;
+        const char *a = q + 12;
+        while (a < lim && (*a == ' ' || *a == '\n' || *a == '\r' || *a == '\t')) a++;
+        if (a >= lim || !strncmp(a, "<parameter=", 11) || !strncmp(a, "</function>", 11) || !strncmp(a, "</tool_call>", 12)) return q;
+    }
+    return first;   // no clean boundary: the first one, as before (NULL: value runs to lim)
+}
+
 // split generated text into content (before the first <tool_call>) and an OpenAI tool_calls
 // JSON array (NULL when there are no calls)
 static char *parse_tool_calls(const char *text, const char *tools, long id, size_t *content_len) {
@@ -1987,7 +2008,7 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
             if (!name) break;
             const char *av = json_get(js, "arguments");
             char *args = !av ? strdup("{}") : *skip_ws(av) == '"' ? json_str(skip_ws(av), NULL) : json_raw(av);
-            size_t cap = strlen(args) * 2 + 16;
+            size_t cap = strlen(args) * 6 + 16;
             char *aesc = malloc(cap), nesc[512], head[1024];
             json_escape(args, aesc, cap);
             json_escape(name, nesc, sizeof nesc);
@@ -2004,7 +2025,14 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
         const char *fe = strchr(fn, '>');
         if (!fe) break;
         char *name = strndup(fn, fe - fn);
-        const char *body_end = end ? end : p + strlen(p);
+        // the call ends at the </tool_call> after </function> (a </tool_call> inside a value doesn't end it)
+        const char *fend = NULL;
+        for (const char *q = fe + 1; (q = strstr(q, "</function>")); q += 11) {
+            const char *a = q + 11;
+            while (*a == ' ' || *a == '\n' || *a == '\r' || *a == '\t') a++;
+            if (!*a || !strncmp(a, "</tool_call>", 12)) { fend = q; end = *a ? a : NULL; break; }
+        }
+        const char *body_end = fend ? fend : end ? end : p + strlen(p);
         sbuf args = {0};
         sb_put(&args, "{");
         int na = 0;
@@ -2013,7 +2041,7 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
             const char *qe = strchr(q, '>');
             if (!qe) break;
             char *pname = strndup(q, qe - q);
-            const char *vs = qe + 1, *ve = strstr(vs, "</parameter>");
+            const char *vs = qe + 1, *ve = param_end(vs, body_end);
             if (!ve || ve > body_end) ve = body_end;
             if (*vs == '\n') vs++;
             size_t vl = ve - vs;
@@ -2030,7 +2058,7 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
             q = ve;
         }
         sb_put(&args, "}");
-        size_t cap = args.n * 2 + 16;
+        size_t cap = args.n * 6 + 16;
         char *aesc = malloc(cap), nesc[512], head[1024];
         json_escape(args.p, aesc, cap);
         json_escape(name, nesc, sizeof nesc);
@@ -2042,7 +2070,7 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
         p = end + 12;
     }
     sb_put(&out, "]");
-    if (k == 0) { free(out.p); return NULL; }
+    if (k == 0) { free(out.p); *content_len = strlen(text); return NULL; }   // nothing parsed: keep the text
     return out.p;
 }
 
@@ -2334,13 +2362,13 @@ static void handle(engine *e, int fd) {
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     } else if (!strcmp(path, "/v1/chat/completions") && body) {
-        const char *roles[256], *contents[256], *tcalls[256];
+        const char *roles[MAX_MSGS], *contents[MAX_MSGS], *tcalls[MAX_MSGS];
         int nm = 0;
         const char *msgs = json_get(body, "messages");
         if (msgs && *(msgs = skip_ws(msgs)) == '[') {
             const char *v = msgs + 1;
             imgs_clear();
-            while (nm < 256) {
+            while (nm < MAX_MSGS) {
                 v = skip_ws(v);
                 if (*v != '{') break;
                 const char *r = json_get(v, "role"), *c = json_get(v, "content");
@@ -2354,8 +2382,9 @@ static void handle(engine *e, int fd) {
             }
         }
         const char *v;
-        int max_tokens = (v = json_get(body, "max_tokens")) ? atoi(v) : 1024;
+        int max_tokens = (v = json_get(body, "max_tokens")) ? atoi(v) : 0;
         if ((v = json_get(body, "max_completion_tokens"))) max_tokens = atoi(v);
+        if (max_tokens <= 0) max_tokens = 4096;   // "max_tokens": null, 0 or missing: a full answer, not nothing
         float temp = (v = json_get(body, "temperature")) ? atof(v) : 0.7f;
         float top_p = (v = json_get(body, "top_p")) ? atof(v) : 0.9f;
         int stream = (v = json_get(body, "stream")) && !strncmp(skip_ws(v), "true", 4);
@@ -2446,6 +2475,13 @@ static void handle(engine *e, int fd) {
         }
         size_t content_len = rc.acc_len;
         char *calls = rc.tools ? parse_tool_calls(rc.acc, tools, rc.id, &content_len) : NULL;
+        if (calls && !strcmp(finish, "length") && !e->lfm && !e->lag) {
+            // cut off inside a call: a half-written call must not run (write_file with half a
+            // file). Report the length limit with the text instead.
+            const char *lastc = NULL;
+            for (const char *q = rc.acc; (q = strstr(q, "<tool_call>")); q += 11) lastc = q;
+            if (lastc && !strstr(lastc, "</tool_call>")) { free(calls); calls = NULL; content_len = rc.acc_len; }
+        }
         if (calls) finish = "tool_calls";
         if (stream) {
             // text held back while it could have been the start of a tool call
@@ -2530,8 +2566,15 @@ static int cmd_serve(engine *e, const char *host, int port) {
                 continue;
             }
         } else if ((c = accept(s, NULL, NULL)) < 0) continue;
+        {   // a client that connects and sends nothing, or stops reading, must not hold the
+            // single-threaded server forever
+            struct timeval rt = {30, 0}, st = {120, 0};
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof rt);
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &st, sizeof st);
+        }
         handle(e, c);
         close(c);
+        if (!e->n_pend) eng_save_prompt_state(e);   // not while another request waits
     }
 }
 
@@ -2740,12 +2783,12 @@ static int cmd_debug_tools(int argc, char **argv) {
         printf("content: [%.*s]\ntool_calls: %s\n", (int)cl, out, calls ? calls : "(none)");
         return 0;
     }
-    const char *roles[256], *contents[256], *tcalls[256];
+    const char *roles[MAX_MSGS], *contents[MAX_MSGS], *tcalls[MAX_MSGS];
     int nm = 0;
     const char *msgs = json_get(body, "messages");
     if (msgs && *(msgs = skip_ws(msgs)) == '[') {
         const char *v = msgs + 1;
-        while (nm < 256) {
+        while (nm < MAX_MSGS) {
             v = skip_ws(v);
             if (*v != '{') break;
             const char *r = json_get(v, "role"), *c = json_get(v, "content");

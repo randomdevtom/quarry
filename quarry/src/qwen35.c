@@ -325,6 +325,8 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
         for (int t = 0; t < 2; t++) { m->h2[t] = xalloc(c->n_embd * 4); m->logits2[t] = xalloc((size_t)c->n_vocab * 4); }
     }
     m->hlast = xalloc(c->n_embd * 4);
+    // QUARRY_MTP_FILL=0: the draft layer's KV only gets rows when it drafts (the old behaviour)
+    m->mtp_fill = m->has_mtp && !getenv("QUARRY_NO_SPEC") && !(getenv("QUARRY_MTP_FILL") && atoi(getenv("QUARRY_MTP_FILL")) == 0);
     m->conv = xalloc((size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
     m->logits = xalloc((size_t)c->n_vocab * 4);
     m->pred = calloc((size_t)(c->n_layer + 1) * 16, sizeof(int));
@@ -519,9 +521,12 @@ static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
     return gq_dot(&q->g, type, n, row);
 }
 
+// QUARRY_PF_SAMENORM=1: guess the next layer's experts from this layer's normed state (old way)
+static int q35_pf_samenorm(void) { static int v = -1; if (v < 0) v = getenv("QUARRY_PF_SAMENORM") && atoi(getenv("QUARRY_PF_SAMENORM")); return v; }
+
 // scratch shared by one forward call
 typedef struct {
-    float *x, *xn, *t1, *t2, *t3, *big, *att, *eg, *eh, *eo, *moe;
+    float *x, *xn, *xp, *t1, *t2, *t3, *big, *att, *eg, *eh, *eo, *moe;
     block_q8_K *qk, *qk2;
     int8_t *a_qs, *a_qs2; float *a_d, *a_d2; int32_t *a_s, *a_s2;
 } scratch;
@@ -535,7 +540,7 @@ static scratch *scr_init(q35_model *m, scratch *sp, int *initp) {
     int mx = c->conv_dim;
     if (c->n_head * c->hd * 2 > mx) mx = c->n_head * c->hd * 2;
     if (c->value_dim > mx) mx = c->value_dim;
-    s.x = xalloc(c->n_embd * 4); s.xn = xalloc(c->n_embd * 4);
+    s.x = xalloc(c->n_embd * 4); s.xn = xalloc(c->n_embd * 4); s.xp = xalloc(c->n_embd * 4);
     s.t1 = xalloc(mx * 4); s.t2 = xalloc(mx * 4); s.t3 = xalloc(mx * 4);
     s.big = xalloc(mx * 4);
     s.att = xalloc((size_t)c->n_head * c->n_ctx * 4);
@@ -1314,12 +1319,96 @@ static void out_logits(q35_model *m, const float *const *xn, int T, float *const
     }
 }
 
+// ---------------- MTP draft layer: its KV cache follows every token ----------------
+// The draft layer attends over its own KV rows. Row p comes from [enorm(embed(tok_p));
+// hnorm(h_{p-1})] through eh_proj, attn_norm, wk/wv, k-norm and RoPE, and does not depend on
+// the draft layer's MoE, so it is cheap to keep for every position: prompt tokens in batches,
+// generated tokens one at a time, an accepted draft at commit. Without it the layer saw only
+// the few rows of earlier drafts, which lowered acceptance.
+static void mm(const qmat *W, const float *X, int ldx, int T, float *Y, int ldy);
+static void mtp_kv_store(q35_model *m, const float *k, const float *v, int pos) {
+    const q35_cfg *c = &m->c;
+    const q35_layer *L = &m->layers[c->n_layer];
+    const int HD = c->hd, NKV = c->n_head_kv, kvd = NKV * HD, half = c->n_rot / 2;
+    float cs[256], sn[256], kk[NKV * HD];
+    const int rp = pos + m->rope_delta;
+    rope_cs(c, L, rp, rp, rp, cs, sn);
+    memcpy(kk, k, sizeof kk);
+    for (int h = 0; h < NKV; h++) {
+        float *p = kk + (size_t)h * HD;
+        rmsnorm(p, p, L->k_norm, HD, c->eps);
+        for (int i = 0; i < half; i++) {
+            const float a = p[i], b = p[i + half];
+            p[i] = a * cs[i] - b * sn[i];
+            p[i + half] = a * sn[i] + b * cs[i];
+        }
+    }
+    f32_to_f16(m->mtp_kc + (size_t)pos * kvd, kk, kvd);
+    f32_to_f16(m->mtp_vc + (size_t)pos * kvd, v, kvd);
+}
+// one row from a token and the normed hidden of the position before it
+static void mtp_kv_row(q35_model *m, int tok, const float *hprev, int pos) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, kvd = c->n_head_kv * c->hd;
+    const q35_layer *L = &m->layers[c->n_layer];
+    scratch *s = scr1(m);
+    float *cat = s->big, *x = s->x, *xn = s->xn;
+    embed(m, tok, s->t3);
+    rmsnorm(cat, s->t3, m->mtp_enorm, D, c->eps);
+    rmsnorm(cat + D, hprev, m->mtp_hnorm, D, c->eps);
+    qin q;
+    qin_init(&q, cat, 2 * D, s->qk, s->a_qs, s->a_d, s->a_s);
+    mv_job j = {&m->eh_proj, x};
+    mv_multi(&j, 1, &q);
+    rmsnorm(xn, x, L->attn_norm, D, c->eps);
+    qin q2;
+    qin_init(&q2, xn, D, s->qk2, s->a_qs2, s->a_d2, s->a_s2);
+    float *k = s->t1, *v = s->t2;
+    mv_job jk[2] = {{&L->wk, k}, {&L->wv, v}};
+    mv_multi(jk, 2, &q2);
+    (void)kvd;
+    mtp_kv_store(m, k, v, pos);
+}
+// rows pos0..pos0+T-1 of a prompt chunk: X holds the chunk's final (pre-norm) hiddens, hprev
+// the normed hidden before the chunk. Leaves hlast = the chunk's last normed hidden.
+static void mtp_kv_chunk(q35_model *m, const int *toks, const float *X, int T, int pos0) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, kvd = c->n_head_kv * c->hd;
+    const q35_layer *L = &m->layers[c->n_layer];
+    const int B = 256;
+    float *cat = malloc((size_t)B * 2 * D * 4), *E = malloc((size_t)B * D * 4), *hn = malloc((size_t)B * D * 4);
+    float *K = malloc((size_t)B * kvd * 4), *V = malloc((size_t)B * kvd * 4);
+    for (int b0 = 0; b0 < T; b0 += B) {
+        const int n = T - b0 < B ? T - b0 : B;
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) {
+            const int t = b0 + i;
+            float *ci = cat + (size_t)i * 2 * D, *h = hn + (size_t)i * D;
+            embed(m, toks[t], h);
+            rmsnorm(ci, h, m->mtp_enorm, D, c->eps);
+            if (t == 0) memcpy(h, m->hlast, D * 4);
+            else rmsnorm(h, X + (size_t)(t - 1) * D, m->output_norm, D, c->eps);
+            rmsnorm(ci + D, h, m->mtp_hnorm, D, c->eps);
+        }
+        mm(&m->eh_proj, cat, 2 * D, n, E, D);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) rmsnorm(hn + (size_t)i * D, E + (size_t)i * D, L->attn_norm, D, c->eps);
+        mm(&L->wk, hn, D, n, K, kvd);
+        mm(&L->wv, hn, D, n, V, kvd);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) mtp_kv_store(m, K + (size_t)i * kvd, V + (size_t)i * kvd, pos0 + b0 + i);
+    }
+    rmsnorm(m->hlast, X + (size_t)(T - 1) * D, m->output_norm, D, c->eps);
+    free(cat); free(E); free(hn); free(K); free(V);
+}
+
 float *q35_forward(q35_model *m, int token, int pos) {
     const q35_cfg *c = &m->c;
     q35_kv_from(m, pos);
     scratch *s = scr(m);
     const int D = c->n_embd;
     float *x = s->x, *xn = s->xn, *res = s->moe;
+    if (m->mtp_fill) mtp_kv_row(m, token, m->hlast, pos);
     embed(m, token, x);
     for (int l = 0; l < c->n_layer; l++) {
         const q35_layer *L = &m->layers[l];
@@ -1333,9 +1422,11 @@ float *q35_forward(q35_model *m, int token, int pos) {
         else { delta_net(m, L, m->rec_idx[l], xn, res, s); q35_prof[0] += qnow() - t0; }
         for (int i = 0; i < D; i++) x[i] += res[i];
         rmsnorm(xn, x, L->post_norm, D, c->eps);
-        // next layer's router sees (approximately) this layer's post-attention input;
-        // use the current normed state as the guess input for prefetch
-        moe(m, l, xn, xn, res, s);
+        // the next layer's experts are guessed from this residual state, normed the way the
+        // next layer's router input will be (its own post_norm weights)
+        const float *xg = xn;
+        if (l + 1 < c->n_layer && !q35_pf_samenorm()) { rmsnorm(s->xp, x, m->layers[l + 1].post_norm, D, c->eps); xg = s->xp; }
+        moe(m, l, xn, xg, res, s);
         for (int i = 0; i < D; i++) x[i] += res[i];
     }
     rmsnorm(xn, x, m->output_norm, D, c->eps);
@@ -1502,7 +1593,8 @@ static void attention2(q35_model *m, const q35_layer *L, int ai, const float *xn
 }
 
 // routed experts (union of both tokens' choices) + shared expert, for two tokens
-static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, float *out0, float *out1, scratch *s0, scratch *s1) {
+static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const float *x0, const float *x1,
+                 float *out0, float *out1, scratch *s0, scratch *s1) {
     const q35_cfg *c = &m->c;
     const q35_layer *L = &m->layers[l];
     const int K = c->n_used, F = c->n_ff, D = c->n_embd;
@@ -1553,7 +1645,13 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, float 
         int p[2][16], pu[16], npu = 0;
         float pw[16];
         float pw1[16];
-        route2(&m->layers[l + 1], xn0, xn1, c, K, p[0], pw, p[1], pw1);
+        const float *g0 = xn0, *g1 = xn1;   // normed with the next layer's weights, as in moe()
+        if (!q35_pf_samenorm()) {
+            rmsnorm(s0->xp, x0, m->layers[l + 1].post_norm, D, c->eps);
+            rmsnorm(s1->xp, x1, m->layers[l + 1].post_norm, D, c->eps);
+            g0 = s0->xp, g1 = s1->xp;
+        }
+        route2(&m->layers[l + 1], g0, g1, c, K, p[0], pw, p[1], pw1);
         for (int j = 0; j < K; j++)
             for (int t = 0; t < 2; t++) {   // interleaved: most likely first
                 int u = 0;
@@ -1682,7 +1780,7 @@ void q35_forward2(q35_model *m, int tok0, int tok1, int pos) {
         for (int i = 0; i < D; i++) { x0[i] += r0[i]; x1[i] += r1[i]; }
         rmsnorm(n0, x0, L->post_norm, D, c->eps);
         rmsnorm(n1, x1, L->post_norm, D, c->eps);
-        moe2(m, l, n0, n1, r0, r1, s0, s1);
+        moe2(m, l, n0, n1, x0, x1, r0, r1, s0, s1);
         for (int i = 0; i < D; i++) { x0[i] += r0[i]; x1[i] += r1[i]; }
     }
     rmsnorm(m->h2[0], x0, m->output_norm, D, c->eps);
@@ -1700,6 +1798,8 @@ void q35_commit(q35_model *m, int keep_both) {
     if (keep_both) {
         m->spec_accepted++;
         for (int r = 0; r < m->n_rec; r++) { float *t = m->sp[r]; m->sp[r] = m->sp_alt[r]; m->sp_alt[r] = t; }
+        // the accepted draft's row in the draft layer's KV (token d at pos+1, after h_pos)
+        if (m->mtp_fill && m->dpos > 0 && m->dpos < c->n_ctx) mtp_kv_row(m, m->dtok, m->h2[0], m->dpos);
         memcpy(m->hlast, m->h2[1], c->n_embd * 4);
     } else {
         memcpy(m->conv, m->conv_bk, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
@@ -1722,10 +1822,20 @@ int q35_draft(q35_model *m, int tok, int pos) {
     qin_init(&q, cat, 2 * D, s->qk, s->a_qs, s->a_d, s->a_s);
     mv_job j = {&m->eh_proj, x};
     mv_multi(&j, 1, &q);
-    if (m->mtp_n >= c->n_ctx) m->mtp_n = 0;
     rmsnorm(xn, x, L->attn_norm, D, c->eps);
-    attention(m, L, -1, m->mtp_kc, m->mtp_vc, m->mtp_n, pos, m->mtp_n + 1, xn, res, s);
-    m->mtp_n++;
+    {   // rows are positions (filled for every token, see mtp_kv_row); attend over the last
+        // QUARRY_MTP_WIN of them: the draft needs the local context, not the whole history
+        static int win = -1;
+        if (win < 0) win = getenv("QUARRY_MTP_WIN") ? atoi(getenv("QUARRY_MTP_WIN")) : 4096;
+        const size_t kvd = (size_t)c->n_head_kv * c->hd;
+        const int lo = m->mtp_fill && pos + 1 > win ? pos + 1 - win : 0;
+        if (m->mtp_fill) attention(m, L, -1, m->mtp_kc + lo * kvd, m->mtp_vc + lo * kvd, pos - lo, pos, pos - lo + 1, xn, res, s);
+        else {   // old behaviour: rows only for drafts
+            if (m->mtp_n >= c->n_ctx) m->mtp_n = 0;
+            attention(m, L, -1, m->mtp_kc, m->mtp_vc, m->mtp_n, pos, m->mtp_n + 1, xn, res, s);
+            m->mtp_n++;
+        }
+    }
     for (int i = 0; i < D; i++) x[i] += res[i];
     rmsnorm(xn, x, L->post_norm, D, c->eps);
     {   // QUARRY_MTP_K: experts per token in the draft layer (its Q8_0 experts are big; fewer
@@ -1752,6 +1862,7 @@ int q35_draft(q35_model *m, int tok, int pos) {
     int best = 0;
     for (int i = 1; i < nv; i++) if (ls[0][i] > ls[0][best]) best = i;
     m->draft_seconds += qnow() - t0;
+    m->dtok = best, m->dpos = pos + 1;
     return best;
 }
 
@@ -2415,6 +2526,7 @@ static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, in
         q35_prof[3] += qnow() - t0;
         for (size_t i = 0; i < (size_t)T * D; i++) b->X[i] += b->R[i];
     }
+    if (m->mtp_fill && tokens) mtp_kv_chunk(m, tokens, b->X, T, pos0);
     return 0;
 }
 

@@ -78,6 +78,7 @@ typedef struct q35_model {
     float *mtp_enorm, *mtp_hnorm, *mtp_head_norm;
     uint16_t *mtp_kc, *mtp_vc;      // its own KV, one row per draft call
     int mtp_n;
+    int mtp_fill, dtok, dpos;       // MTP KV kept for every position; the last draft and its position
     float *hlast;                   // final normed hidden of the last forward (feeds the MTP)
     float *h2[2], *logits2[2];      // 2-token verify outputs
     uint64_t spec_steps, spec_accepted;
