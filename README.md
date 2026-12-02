@@ -165,24 +165,26 @@ curl -fsSL https://raw.githubusercontent.com/randomdevtom/quarry/main/install.sh
 Run it as your own user, not with sudo. It needs no environment variables: everything is an
 option (`./install.sh --help`).
 
-The installer:
+One command, no questions. The installer:
 
 1. checks the CPU (AVX-512 VNNI), RAM and build tools, and prints the package command if any are missing
 2. builds llama.cpp's tokenizer library (pinned, tested version) and Quarry, and links `~/.local/bin/quarry`
-3. downloads the default model (Qwen3.8-35B-A3B Distill, Q3_K_M, 17.7GB), or uses `--model your.gguf`
+3. uses the model of an earlier install, or `--model your.gguf`, or downloads the default
+   (Qwen3.8-35B-A3B Distill, Q3_K_M, 17.7GB)
 4. sizes the expert cache to your RAM and writes `~/.config/quarry/quarry.env`
 5. runs Quarry as a systemd user service (starts at login), serving the chat page and the API on port 8090
-6. optionally shares the chat on your Tailscale tailnet (`tailscale serve`, HTTPS, tailnet only)
-7. optionally adds Quarry as a provider in opencode
+6. turns on automatic updates: an hourly check that restarts the service only after 10 idle
+   minutes, never in the middle of a request; a clone with local changes is never touched
 
-Updates: `quarry update` pulls the latest version, rebuilds, and restarts the service. The
-installer can also check hourly by itself (a systemd user timer; `--auto-update`,
-`--no-auto-update`). The service is restarted only after 10 minutes without requests, never in
-the middle of one, and a clone with local changes or its own commits is never touched.
+Extras only when asked: `--tailscale` (share the chat on your tailnet) and `--opencode` (add
+Quarry as an opencode provider). Turn things off with `--no-service` and `--no-auto-update`.
+Settings: `--port`, `--ctx`, `--cache GB|auto`, `--models-dir` (also as `--name=value`).
+`quarry update` updates by hand; `./install.sh --uninstall` removes the service, config, timer
+and link (models and the build stay).
 
-`./install.sh --yes` takes the defaults without asking. Other options (also as `--name=value`):
-`--port`, `--ctx`, `--cache GB|auto`, `--models-dir`, `--no-service`, `--tailscale`, `--opencode`. `./install.sh --uninstall`
-removes the service, config and link (models and the build stay).
+Afterwards, `quarry` opens the menu: chat, models (`quarry pull NAME` gets more from the Ollama
+library or Hugging Face, and models your Ollama already has are picked up), the expert cache
+size, the server, and apps such as openLLinuxM.
 
 To build by hand instead: gcc with AVX-512 VNNI and OpenMP, plus libllama (tokenizer only;
 `vendor/llama.cpp` is used when built), then `cd quarry && make`.

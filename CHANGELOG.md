@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- installer: one command, no questions (service and hourly updates on by default; --tailscale and --opencode only when asked)
 - updates: `quarry update` (or `./install.sh --update`) pulls, rebuilds (llama.cpp only when its
   pinned version changed) and restarts the service once it has been idle for 10 minutes; the
   installer offers an hourly automatic check (systemd user timer). Clones with local changes

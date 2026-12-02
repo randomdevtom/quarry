@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
-# Quarry installer: checks the machine, builds everything, gets a model, picks settings for
-# your RAM, and (optionally) runs Quarry as a background service with Tailscale and opencode.
+# Quarry installer: one command, no questions. It checks the machine, builds Quarry, gets a
+# model (the one you have, or the default download), sizes the expert cache to your RAM, runs
+# Quarry as a background service, and turns on automatic updates.
 #
-#   ./install.sh                 interactive
 #   curl -fsSL https://raw.githubusercontent.com/randomdevtom/quarry/main/install.sh | bash
-#                                the same, without cloning first (clones to ~/quarry)
-#   ./install.sh --yes           accept the defaults (download the default model, install the service)
+#   ./install.sh                 the same, from a clone
 #   ./install.sh --model PATH    use a GGUF you already have
-#   ./install.sh --update        update: pull the latest version, rebuild, restart the service when idle
-#                                (the same as 'quarry update'; also what automatic updates run)
+#   ./install.sh --update        update now (the same as 'quarry update')
 #   ./install.sh --uninstall     remove the service, config and links (keeps models and the build)
 #
-# Options: --port N (8090)  --ctx N (16384)  --cache GB|auto (auto)  --models-dir DIR (~/models/quarry)
-#          --no-service  --tailscale / --no-tailscale  --opencode / --no-opencode  --yes
-#          --auto-update / --no-auto-update (hourly check, restarts only after 10 idle minutes)
-# Options also take the --name=value form.
+# Extras, only when asked: --tailscale  --opencode. Turn things off: --no-service  --no-auto-update.
+# Settings: --port N  --ctx N  --cache GB|auto  --models-dir DIR (also as --name=value). --help lists all.
 set -euo pipefail
 
 REPO_URL="https://github.com/randomdevtom/quarry"
@@ -29,7 +25,7 @@ BIN_LINK="$HOME/.local/bin/quarry"
 ARCHS="qwen35moe qwen3moe mellum lfm2moe laguna inkling2_loop"   # what Quarry runs
 
 MODEL="" PORT=8090 CTX=16384 CACHE="" MODELS_DIR="$HOME/models/quarry"
-YES=0 SERVICE=ask TAILSCALE=ask OPENCODE=ask UNINSTALL=0 AUTOUPDATE=ask UPDATE=0 FORCE=0 AFTER_PULL=0
+SERVICE=yes TAILSCALE=no OPENCODE=no UNINSTALL=0 AUTOUPDATE=yes UPDATE=0 FORCE=0 AFTER_PULL=0
 IDLE_RESTART=600   # automatic updates restart the server only after this many seconds without requests
 
 # ---------- output helpers ----------
@@ -38,37 +34,27 @@ step() { printf '\n%s==>%s %s%s%s\n' "$O" "$N" "$B" "$*" "$N"; }
 ok()   { printf '   %s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '   %s!%s %s\n' "$Y" "$N" "$*"; }
 die()  { printf '\n%s✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
-ask()  {   # ask "question" default(y/n) -> 0 for yes
-  local q="$1" def="$2" a=""
-  if [ "$YES" = 1 ] || [ ! -t 0 ]; then [ "$def" = y ]; return; fi
-  read -r -p "   $q [$( [ "$def" = y ] && echo Y/n || echo y/N )] " a || true
-  a="${a:-$def}"; [[ "$a" =~ ^[Yy] ]]
-}
 usage() {
   cat <<'HELP'
-Quarry installer
+Quarry installer: one command, no questions.
 
-  ./install.sh                 interactive
-  ./install.sh --yes           accept the defaults (download the default model, install the service)
-  ./install.sh --model PATH    use a GGUF you already have
-  ./install.sh --update        pull the latest version, rebuild, restart the service when idle
+  ./install.sh                 build, get a model, run it as a service, keep it updated
+  ./install.sh --model PATH    use a GGUF you already have instead of downloading one
+  ./install.sh --update        update now (the same as 'quarry update')
   ./install.sh --uninstall     remove the service, config and links (keeps models and the build)
 
-Options:
-  --model PATH       GGUF model to serve (default: download Qwen3.8-35B-A3B Distill Q3_K_M, 17.7 GB)
-  --models-dir DIR   where downloaded models go (default: ~/models/quarry)
+Options (also as --name=value):
+  --model PATH       GGUF to serve (default: the model of an earlier install, else download
+                     Qwen3.8-35B-A3B Distill Q3_K_M, 17.7 GB)
+  --models-dir DIR   where the default model is downloaded (default: ~/models/quarry)
   --port N           HTTP port (default: 8090)
   --ctx N            context size in tokens (default: 16384)
   --cache GB|auto    RAM for the expert cache (default: auto, from your RAM)
-  --no-service       don't install the systemd user service
-  --tailscale, --no-tailscale   share the chat on your tailnet (asked if Tailscale is logged in)
-  --opencode, --no-opencode     add Quarry as an opencode provider (asked if opencode is installed)
-  --auto-update, --no-auto-update   check for updates every hour (systemd timer); the server is
-                     restarted only after 10 minutes without requests, never in the middle of one
+  --no-service       don't run Quarry as a background service
+  --no-auto-update   don't check for updates every hour
+  --tailscale        also share the chat on your tailnet (HTTPS, tailnet only)
+  --opencode         also add Quarry as a provider in opencode
   --force            with --update: rebuild and restart even when already up to date
-  --yes, -y          don't ask, take the defaults
-
-Every option also works as --name=value. No environment variables are needed.
 HELP
 }
 
@@ -91,8 +77,6 @@ if [ -z "$ROOT" ] || [ ! -d "$ROOT/quarry/src" ]; then
     printf 'Downloading Quarry to %s\n' "$DEST"
     git clone -q --depth 1 "$REPO_URL" "$DEST"
   fi
-  # piped scripts read the pipe as stdin: give the installer the terminal back for its questions
-  if [ -r /dev/tty ] && [ -w /dev/tty ] && { : </dev/tty; } 2>/dev/null; then exec bash "$DEST/install.sh" "$@" </dev/tty; fi
   exec bash "$DEST/install.sh" "$@"
 fi
 QDIR="$ROOT/quarry"
@@ -118,7 +102,7 @@ while [ $# -gt 0 ]; do
     --opencode) OPENCODE=yes ;;
     --no-tailscale) TAILSCALE=no ;;
     --no-opencode) OPENCODE=no ;;
-    --yes|-y) YES=1 ;;
+    --yes|-y) ;;   # kept for old commands: the installer never asks now
     --uninstall) UNINSTALL=1 ;;
     --update) UPDATE=1 ;;
     --after-pull) UPDATE=1; AFTER_PULL=1 ;;   # internal: the updated script continues the update
@@ -286,8 +270,8 @@ else
   if [ -f "$MODEL" ] && [ ! -f "$MODEL.part" ]; then
     ok "found $MODEL"
   else
-    echo "   Default model: Qwen3.8-35B-A3B Distill, Q3_K_M (17.7 GB, a Qwen3.6-35B-A3B fine-tune)."
-    ask "Download it to $MODELS_DIR?" y || die "no model. Rerun with --model /path/to/model.gguf"
+    echo "   Downloading the default model: Qwen3.8-35B-A3B Distill, Q3_K_M (17.7 GB) to $MODELS_DIR"
+    echo "   (to use your own instead: Ctrl+C, then ./install.sh --model /path/to/model.gguf)"
     mkdir -p "$MODELS_DIR"
     free_gb=$(df -BG --output=avail "$MODELS_DIR" | tail -1 | tr -dc 0-9)
     [ "${free_gb:-0}" -ge 18 ] || die "only ${free_gb} GB free in $MODELS_DIR, 18 GB needed"
@@ -325,7 +309,7 @@ ok "wrote $CONF"
 step "Background service"
 URL="http://127.0.0.1:$PORT/"
 if [ "$SERVICE" != no ] && command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1 \
-   && { [ "$SERVICE" = yes ] || ask "Run Quarry in the background now and at login (systemd user service)?" y; }; then
+   && [ "$SERVICE" = yes ]; then
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/quarry.service" <<EOF
 [Unit]
@@ -362,7 +346,7 @@ fi
 step "Updates"
 AUTO=no
 if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1 \
-   && { [ "$AUTOUPDATE" = yes ] || { [ "$AUTOUPDATE" = ask ] && ask "Keep Quarry up to date automatically (hourly check; restarts only when idle)?" y; }; }; then
+   && [ "$AUTOUPDATE" = yes ]; then
   mkdir -p "$UNIT_DIR"
   cat > "$UNIT_DIR/quarry-update.service" <<UNIT
 [Unit]
@@ -396,28 +380,27 @@ else
   ok "off; update by hand with: quarry update"
 fi
 
-# ---------- 7. Tailscale (other devices) ----------
-step "Tailscale"
+# ---------- 7. Tailscale (other devices; only with --tailscale) ----------
 TS_URL=""
-if ! command -v tailscale >/dev/null; then
-  ok "not installed; skipped (Quarry stays on this machine)"
+if [ "$TAILSCALE" != yes ]; then
+  :
+elif step "Tailscale" && ! command -v tailscale >/dev/null; then
+  warn "Tailscale is not installed; skipped"
 elif ! tailscale status >/dev/null 2>&1; then
   warn "installed but not logged in. After 'sudo tailscale up', run: tailscale serve --bg $PORT"
-elif [ "$TAILSCALE" = yes ] || { [ "$TAILSCALE" = ask ] && ask "Share the chat with your tailnet (HTTPS, tailnet only)?" n; }; then
+else
   if tailscale serve --bg "$PORT" >/dev/null 2>&1 || sudo tailscale serve --bg "$PORT" >/dev/null 2>&1; then
     TS_URL="https://$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')/"
     ok "available on your tailnet at $TS_URL"
   else
     warn "tailscale serve failed; run it yourself: sudo tailscale serve --bg $PORT"
   fi
-else
-  ok "skipped"
 fi
 
-# ---------- 8. opencode ----------
-step "opencode"
+# ---------- 8. opencode (only with --opencode) ----------
 OC="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json"
-if [ "$OPENCODE" = yes ] || { [ "$OPENCODE" = ask ] && command -v opencode >/dev/null && ask "Add Quarry as a provider in opencode?" y; }; then
+if [ "$OPENCODE" = yes ]; then
+  step "opencode"
   mkdir -p "$(dirname "$OC")"
   [ -f "$OC" ] && cp "$OC" "$OC.bak.$(date +%s)"
   python3 - "$OC" "$PORT" "$CTX" "$(basename "$MODEL" .gguf)" <<'PY'
@@ -440,8 +423,6 @@ with open(path, "w") as f:
     f.write("\n")
 PY
   ok "added provider 'quarry' to $OC (pick model quarry/quarry); backup saved next to it"
-else
-  ok "skipped"
 fi
 
 # ---------- done ----------
@@ -449,7 +430,8 @@ printf '\n%s%sQuarry is ready.%s\n' "$G" "$B" "$N"
 [ "$SERVICE" = yes ] && echo "   Chat:      $URL"
 [ -n "$TS_URL" ] && echo "   Tailnet:   $TS_URL"
 echo "   API:       http://127.0.0.1:$PORT/v1  (OpenAI-compatible)"
-echo "   Terminal:  quarry run -m \"$MODEL\""
+echo "   Menu:      quarry   (chat, models, expert cache, apps)"
+echo "   Models:    quarry pull qwen3.6:35b-a3b   ·   quarry list"
 echo "   Settings:  $CONF"
 [ "$SERVICE" = yes ] && echo "   Logs:      journalctl --user -u quarry -f"
 echo "   Update:    quarry update$( [ "$AUTO" = yes ] && echo "  (automatic: hourly)")"
