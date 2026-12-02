@@ -184,7 +184,16 @@ if [ "$UPDATE" = 1 ]; then
     fi
     branch="$(git rev-parse --abbrev-ref HEAD)"
     [ "$branch" != HEAD ] || { ok "$ROOT is not on a branch: not updating"; exit 0; }
-    git fetch -q origin "$branch" || die "could not reach $REPO_URL"
+    # follow the branch's upstream; a local-only branch follows the same name on GitHub if it is
+    # there, else main
+    remote="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+    remote="${remote#origin/}"
+    if [ -z "$remote" ] || [ "$remote" = "@{u}" ]; then
+      heads="$(git ls-remote --heads origin 2>/dev/null)" || die "could not reach $REPO_URL"
+      if grep -q "refs/heads/$branch\$" <<<"$heads"; then remote="$branch"; else remote=main; fi
+    fi
+    [ "$remote" = "$branch" ] || ok "branch $branch is not on GitHub: following $remote"
+    git fetch -q origin "$remote" || die "could not reach $REPO_URL (or it has no branch $remote)"
     old="$(git rev-parse HEAD)" new="$(git rev-parse FETCH_HEAD)"
     if [ "$old" = "$new" ]; then
       ok "up to date ($(git log -1 --format='%h %s'))"
