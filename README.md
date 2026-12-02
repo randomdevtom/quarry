@@ -152,15 +152,13 @@ matches at cosine >= 0.997.
 ## Install
 
 ```sh
-git clone https://github.com/randomdevtom/quarry && cd quarry
-./install.sh
-```
-
-or, without cloning first (it clones to `~/quarry`, or `QUARRY_DIR`, and runs from there):
-
-```sh
 curl -fsSL https://raw.githubusercontent.com/randomdevtom/quarry/main/install.sh | bash
 ```
+
+Quarry is installed in `~/.local/share/quarry` as a plain copy of `main` (not a git clone; the
+version is in its `VERSION` file). Models are never kept there: the default download and
+`quarry pull` save to `~/models/quarry`. To work on Quarry itself, clone the repo and run
+`./install.sh` from the clone; it then builds and updates in place with git.
 
 Run it as your own user, not with sudo. It needs no environment variables: everything is an
 option (`./install.sh --help`).
@@ -173,14 +171,17 @@ One command, no questions. The installer:
    (Qwen3.8-35B-A3B Distill, Q3_K_M, 17.7GB)
 4. sizes the expert cache to your RAM and writes `~/.config/quarry/quarry.env`
 5. runs Quarry as a systemd user service (starts at login), serving the chat page and the API on port 8090
-6. turns on automatic updates: an hourly check that restarts the service only after 10 idle
-   minutes, never in the middle of a request; a clone with local changes is never touched
+6. turns on automatic updates: an hourly check that downloads the new version, builds it next
+   to the installed one and swaps only if the build works, then restarts the service after 10
+   idle minutes, never in the middle of a request (a development clone updates with git, and
+   one with local changes is never touched)
 
 Extras only when asked: `--tailscale` (share the chat on your tailnet) and `--opencode` (add
 Quarry as an opencode provider). Turn things off with `--no-service` and `--no-auto-update`.
 Settings: `--port`, `--ctx`, `--cache GB|auto`, `--models-dir` (also as `--name=value`).
-`quarry update` updates by hand; `./install.sh --uninstall` removes the service, config, timer
-and link (models and the build stay).
+`quarry update` updates by hand; `quarry uninstall` removes the service, settings, timer, link
+and the install (your models stay). An install made by an older installer (a clone in
+`~/quarry`) moves to `~/.local/share/quarry` on its next update.
 
 Afterwards, `quarry` opens the menu: chat, models (`quarry pull NAME` gets more from the Ollama
 library or Hugging Face, and models your Ollama already has are picked up), settings (expert

@@ -7,7 +7,7 @@
 #   ./install.sh                 the same, from a clone
 #   ./install.sh --model PATH    use a GGUF you already have
 #   ./install.sh --update        update now (the same as 'quarry update')
-#   ./install.sh --uninstall     remove the service, config and links (keeps models and the build)
+#   quarry uninstall             remove Quarry (keeps your models)
 #
 # Extras, only when asked: --tailscale  --opencode. Turn things off: --no-service  --no-auto-update.
 # Settings: --port N  --ctx N  --cache GB|auto  --models-dir DIR (also as --name=value). --help lists all.
@@ -22,6 +22,11 @@ CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/quarry"
 CONF="$CONF_DIR/quarry.env"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 BIN_LINK="$HOME/.local/bin/quarry"
+# an install for users is a snapshot of main (no git): $APP, with llama.cpp built once next to it
+APP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/quarry"
+APP="$APP_HOME/app"
+GH_API="https://api.github.com/repos/randomdevtom/quarry"
+TARBALL="https://codeload.github.com/randomdevtom/quarry/tar.gz"
 ARCHS="qwen35moe qwen3moe mellum lfm2moe laguna inkling2_loop"   # what Quarry runs
 
 MODEL="" PORT=8090 CTX=16384 CACHE="" MODELS_DIR="$HOME/models/quarry"
@@ -34,6 +39,18 @@ step() { printf '\n%s==>%s %s%s%s\n' "$O" "$N" "$B" "$*" "$N"; }
 ok()   { printf '   %s✓%s %s\n' "$G" "$N" "$*"; }
 warn() { printf '   %s!%s %s\n' "$Y" "$N" "$*"; }
 die()  { printf '\n%s✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+# the newest commit on main (40 hex digits), or nothing
+latest_sha() {
+  local s
+  s="$(curl -fsSL -m 20 -H "Accept: application/vnd.github.sha" "$GH_API/commits/main" 2>/dev/null)" || return 1
+  [[ "$s" =~ ^[0-9a-f]{40}$ ]] && printf '%s' "$s"
+}
+# that commit's files into a fresh folder, with VERSION
+fetch_snapshot() {
+  rm -rf "$2" && mkdir -p "$2" || return 1
+  curl -fsSL -m 600 "$TARBALL/$1" | tar -xz -C "$2" --strip-components=1 || { rm -rf "$2"; return 1; }
+  printf '%s\n' "$1" > "$2/VERSION"
+}
 usage() {
   cat <<'HELP'
 Quarry installer: one command, no questions.
@@ -41,7 +58,7 @@ Quarry installer: one command, no questions.
   ./install.sh                 build, get a model, run it as a service, keep it updated
   ./install.sh --model PATH    use a GGUF you already have instead of downloading one
   ./install.sh --update        update now (the same as 'quarry update')
-  ./install.sh --uninstall     remove the service, config and links (keeps models and the build)
+  quarry uninstall             remove Quarry (keeps your models); from a clone: ./install.sh --uninstall
 
 Options (also as --name=value):
   --model PATH       GGUF to serve (default: the model of an earlier install, else download
@@ -66,21 +83,17 @@ ROOT=""
 if [ -n "$SRC" ] && [ -f "$SRC" ]; then ROOT="$(cd "$(dirname "$SRC")" && pwd)"; fi
 if [ -z "$ROOT" ] || [ ! -d "$ROOT/quarry/src" ]; then
   case " $* " in *" -h "*|*" --help "*) usage; exit 0 ;; esac
-  DEST="${QUARRY_DIR:-$HOME/quarry}"
-  command -v git >/dev/null || die "git is needed to download Quarry (install git, then run this again)"
-  if [ -d "$DEST/.git" ]; then
-    printf 'Updating Quarry in %s\n' "$DEST"
-    git -C "$DEST" pull -q --ff-only || printf '   (could not update %s; using it as it is)\n' "$DEST"
-  elif [ -e "$DEST" ]; then
-    die "$DEST exists but is not a Quarry clone; move it, or set QUARRY_DIR=/other/folder"
-  else
-    printf 'Downloading Quarry to %s\n' "$DEST"
-    git clone -q --depth 1 "$REPO_URL" "$DEST"
-  fi
-  exec bash "$DEST/install.sh" "$@"
+  for t in curl tar; do command -v "$t" >/dev/null || die "$t is needed to download Quarry"; done
+  printf 'Downloading Quarry to %s\n' "$APP"
+  sha="$(latest_sha)" || die "could not reach $REPO_URL"
+  fetch_snapshot "$sha" "$APP_HOME/new" || die "could not download Quarry from $REPO_URL"
+  exec bash "$APP_HOME/new/install.sh" "$@"
 fi
 QDIR="$ROOT/quarry"
-LLAMA_DIR="$ROOT/vendor/llama.cpp"
+# a snapshot (users) or a git clone (development)
+SNAP=0
+[ -f "$ROOT/VERSION" ] && [ ! -d "$ROOT/.git" ] && SNAP=1
+if [ "$SNAP" = 1 ]; then LLAMA_DIR="$APP_HOME/llama.cpp"; else LLAMA_DIR="$ROOT/vendor/llama.cpp"; fi
 
 # ---------- options ----------
 while [ $# -gt 0 ]; do
@@ -145,8 +158,32 @@ build_llama() {
   ok "built libllama and libmtmd (images)"
 }
 build_quarry() {
-  make -C "$QDIR" -j "$(nproc)" >/dev/null
+  make -C "$QDIR" LLAMA_DIR="$LLAMA_DIR" -j "$(nproc)" >/dev/null || die "the build failed; the installed Quarry is unchanged"
   ok "built $QDIR/build/quarry"
+}
+# a snapshot is built in $APP_HOME/new; once it builds, it replaces $APP
+promote() {
+  [ "$ROOT" = "$APP_HOME/new" ] || return 0
+  rm -rf "$APP_HOME/old"
+  [ -d "$APP" ] && mv "$APP" "$APP_HOME/old"
+  mv "$ROOT" "$APP"
+  rm -rf "$APP_HOME/old"
+  ROOT="$APP" QDIR="$APP/quarry"
+  ok "installed in $APP ($(cut -c1-7 "$APP/VERSION"))"
+}
+# point the command, the service and the update timer at this install (an older install was a
+# git clone in ~/quarry)
+relink() {
+  mkdir -p "$(dirname "$BIN_LINK")"
+  ln -sf "$QDIR/build/quarry" "$BIN_LINK"
+  local changed=0 u="$UNIT_DIR/quarry.service" t="$UNIT_DIR/quarry-update.service"
+  if [ -f "$u" ] && ! grep -qF "ExecStart=$QDIR/build/quarry " "$u"; then
+    sed -i -E "s#^ExecStart=[^ ]*/quarry/build/quarry #ExecStart=$QDIR/build/quarry #" "$u"; changed=1
+  fi
+  if [ -f "$t" ] && ! grep -qF "\"$ROOT/install.sh\"" "$t"; then
+    sed -i -E "s#^ExecStart=/usr/bin/env bash \"[^\"]*/install\.sh\"#ExecStart=/usr/bin/env bash \"$ROOT/install.sh\"#" "$t"; changed=1
+  fi
+  if [ "$changed" = 1 ] && command -v systemctl >/dev/null; then systemctl --user daemon-reload 2>/dev/null || true; fi
 }
 
 # restart the service on the new build, but only when nobody is using it: Quarry answers
@@ -178,7 +215,20 @@ if [ "$UPDATE" = 1 ]; then
   cd "$ROOT"
   if [ "$AFTER_PULL" = 0 ]; then
     printf '%s\n' "$(date '+%F %T') Quarry update"
-    [ -d .git ] || die "$ROOT is not a git clone: update by installing again (git clone $REPO_URL)"
+    if [ "$SNAP" = 1 ] || { [ -d .git ] && [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = true ]; }; then
+      # an install (a snapshot, or a clone made by an older installer, which becomes a snapshot)
+      sha="$(latest_sha)" || die "could not reach $REPO_URL"
+      have="$(cat VERSION 2>/dev/null || git rev-parse HEAD 2>/dev/null || true)"
+      if [ "$sha" = "$have" ] && [ "$ROOT" = "$APP" ]; then
+        ok "up to date (${sha:0:7})"
+        [ "$FORCE" = 1 ] || { restart_when_idle; exit 0; }
+      fi
+      fetch_snapshot "$sha" "$APP_HOME/new" || die "could not download Quarry from $REPO_URL"
+      ok "downloaded ${sha:0:7}"
+      args=(--after-pull); [ "$FORCE" = 1 ] && args+=(--force)
+      exec bash "$APP_HOME/new/install.sh" "${args[@]}"
+    fi
+    # a development clone: git
     if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
       ok "$ROOT has local changes: not updating (commit or stash them first)"; exit 0
     fi
@@ -211,6 +261,9 @@ if [ "$UPDATE" = 1 ]; then
   step "Building"
   build_llama
   build_quarry
+  promote
+  relink
+  [ -d "$HOME/quarry/.git" ] && [ "$ROOT" = "$APP" ] && ok "the old copy in ~/quarry is no longer used: you can delete it"
   step "Service"
   restart_when_idle
   exit 0
@@ -228,7 +281,12 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -f "$UNIT_DIR/quarry.service" "$UNIT_DIR/quarry-update.service" "$UNIT_DIR/quarry-update.timer" && systemctl --user daemon-reload 2>/dev/null || true
   [ -L "$BIN_LINK" ] && rm -f "$BIN_LINK"
   rm -rf "$CONF_DIR"
-  ok "done (models in $MODELS_DIR and the build in $ROOT are kept)"
+  if [ "$SNAP" = 1 ]; then
+    rm -rf "$APP_HOME"
+    ok "done (removed $APP_HOME; models in $MODELS_DIR are kept)"
+  else
+    ok "done (models in $MODELS_DIR and the build in $ROOT are kept)"
+  fi
   exit 0
 fi
 
@@ -259,8 +317,8 @@ build_llama
 # ---------- 3. Quarry ----------
 step "Building Quarry"
 build_quarry
-mkdir -p "$(dirname "$BIN_LINK")"
-ln -sf "$QDIR/build/quarry" "$BIN_LINK"
+promote
+relink
 ok "linked $BIN_LINK"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "add ~/.local/bin to your PATH to run 'quarry' from anywhere";; esac
 
@@ -439,9 +497,9 @@ printf '\n%s%sQuarry is ready.%s\n' "$G" "$B" "$N"
 [ "$SERVICE" = yes ] && echo "   Chat:      $URL"
 [ -n "$TS_URL" ] && echo "   Tailnet:   $TS_URL"
 echo "   API:       http://127.0.0.1:$PORT/v1  (OpenAI-compatible)"
-echo "   Menu:      quarry   (chat, models, expert cache, apps)"
+echo "   Menu:      quarry   (chat, models, settings, apps)"
 echo "   Models:    quarry pull qwen3.6:35b-a3b   ·   quarry list"
 echo "   Settings:  $CONF"
 [ "$SERVICE" = yes ] && echo "   Logs:      journalctl --user -u quarry -f"
 echo "   Update:    quarry update$( [ "$AUTO" = yes ] && echo "  (automatic: hourly)")"
-echo "   Remove:    ./install.sh --uninstall"
+echo "   Remove:    quarry uninstall"

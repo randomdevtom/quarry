@@ -1,6 +1,6 @@
 // Quarry: the menu you get from plain `quarry`, a chat in the terminal that talks to the
 // running server, and a model store like Ollama's: `quarry pull NAME` saves models by name in
-// ~/.quarry/models (QUARRY_MODELS), `quarry list`, `quarry rm`, and names work for -m.
+// ~/models/quarry (QUARRY_MODELS), `quarry list`, `quarry rm`, and names work for -m.
 // Models a local Ollama install already has are used too, when Quarry runs their architecture:
 // they are linked into the store (no second copy), and pulls reuse Ollama's blobs.
 #define _GNU_SOURCE
@@ -64,7 +64,15 @@ static const char *home_dir(void) {
 static void store_dir(char *o, size_t n) {
     const char *e = getenv("QUARRY_MODELS");
     if (e && *e) snprintf(o, n, "%s", e);
-    else snprintf(o, n, "%s/.quarry/models", home_dir());
+    else snprintf(o, n, "%s/models/quarry", home_dir());   // with your other models, never inside Quarry's install
+}
+// where earlier versions saved pulled models: still read
+static void old_store_dir(char *o, size_t n) { snprintf(o, n, "%s/.quarry/models", home_dir()); }
+// the server's pid and log when it runs without systemd
+static void state_dir(char *o, size_t n) {
+    const char *x = getenv("XDG_STATE_HOME");
+    if (x && *x) snprintf(o, n, "%s/quarry", x);
+    else snprintf(o, n, "%s/.local/state/quarry", home_dir());
 }
 
 static void conf_path(char *o, size_t n) {
@@ -433,9 +441,15 @@ static void read_info(const char *dir, const char *key, char *o, size_t n) {
     fclose(f);
 }
 
+static void scan_store_in(mlist *l, const char *sd);
 static void scan_store(mlist *l) {
     char sd[4096];
     store_dir(sd, sizeof sd);
+    scan_store_in(l, sd);
+    old_store_dir(sd, sizeof sd);
+    scan_store_in(l, sd);
+}
+static void scan_store_in(mlist *l, const char *sd) {
     DIR *d = opendir(sd);
     if (!d) return;
     struct dirent *de;
@@ -1114,7 +1128,7 @@ static void conf_defaults(void) {
     if (!conf_get("QUARRY_CTX", v, sizeof v)) conf_set("QUARRY_CTX", "16384");
 }
 
-static void pid_path(char *o, size_t n) { snprintf(o, n, "%s/.quarry/serve.pid", home_dir()); }
+static void pid_path(char *o, size_t n) { char d[4000]; state_dir(d, sizeof d); snprintf(o, n, "%s/serve.pid", d); }
 
 // start, stop or restart the server: the systemd user service, or a background process
 static int server_ctl(const char *what) {
@@ -1139,10 +1153,10 @@ static int server_ctl(const char *what) {
     if (!conf_get("QUARRY_MODEL", model, sizeof model)) return -1;
     snprintf(port, sizeof port, "%d", conf_port());
     if (!conf_get("QUARRY_CTX", ctx, sizeof ctx)) snprintf(ctx, sizeof ctx, "16384");
-    snprintf(log, sizeof log, "%s/.quarry/serve.log", home_dir());
-    char d[4096];
-    snprintf(d, sizeof d, "%s/.quarry", home_dir());
+    char d[4000];
+    state_dir(d, sizeof d);
     mkdirs(d);
+    snprintf(log, sizeof log, "%s/serve.log", d);
     pid_t p = fork();
     if (p < 0) return -1;
     if (!p) {
@@ -1185,7 +1199,7 @@ static int wait_ready(void) {
         char *av[] = {"journalctl", "--user", "-u", "quarry.service", "-n", "15", "--no-pager", "-o", "cat", NULL};
         run_argv(av, 0);
     } else {
-        printf("  log: ~/.quarry/serve.log\n");
+        printf("  log: ~/.local/state/quarry/serve.log\n");
     }
     return -1;
 }
@@ -1509,7 +1523,7 @@ static void models_menu(void) {
         const int n = l.n + X;
         char **lab = calloc(n, sizeof *lab), **hint = calloc(n, sizeof *hint);
         lab[0] = strdup("+ Pull a model…");
-        hint[0] = strdup("from the Ollama library or Hugging Face, saved in ~/.quarry/models");
+        hint[0] = strdup("from the Ollama library or Hugging Face, saved in ~/models/quarry");
         lab[1] = strdup("+ Add a model folder…");
         hint[1] = strdup("where you keep GGUF files (QUARRY_MODEL_DIRS)");
         int sel = X;

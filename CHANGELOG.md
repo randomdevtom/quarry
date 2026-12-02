@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- install: a plain copy of main in `~/.local/share/quarry` instead of a git clone in `~/quarry`;
+  updates download the new version, build it beside the installed one and swap only when the
+  build works; older installs move there on their next update. `quarry uninstall`
+- models: `quarry pull` saves to `~/models/quarry` (was `~/.quarry/models`, still read); the
+  server's pid and log without systemd are in `~/.local/state/quarry`
+- update: a development clone on a branch that isn't on GitHub follows main
 - menu: Settings (expert cache, context size, vision on/off, port, prompt cache on disk,
   automatic updates on/off), with one restart prompt when you leave; menu descriptions that
   span several lines no longer leave copies of the title behind

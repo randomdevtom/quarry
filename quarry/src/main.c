@@ -2540,11 +2540,12 @@ static void usage(void) {
             "quarry - CPU MoE inference with an SSD-backed expert cache\n\n"
             "  quarry                      the menu: chat, models, expert cache, server, apps\n"
             "  quarry pull NAME            get a model from the Ollama library or Hugging Face (hf.co/user/repo:Q4_K_M)\n"
-            "  quarry list [--all] | rm NAME   models in ~/.quarry/models, ~/models and your Ollama\n"
+            "  quarry list [--all] | rm NAME   models in ~/models (pulled ones in ~/models/quarry) and your Ollama\n"
             "  -m takes a file or a model name; --cache-gb N sets the RAM expert cache (QUARRY_CACHE_GB)\n\n"
             "  quarry run   -m model.gguf [-p prompt] [-n max_tokens] [--temp t] [-c ctx]\n"
             "  quarry serve -m model.gguf [--host 127.0.0.1] [--port 8090] [-c ctx]\n"
             "  quarry update [--force]   pull the latest version, rebuild, restart the service when idle\n"
+            "  quarry uninstall          remove the service, settings and Quarry itself (models stay)\n"
             "  models: Qwen3.5/3.6 MoE (qwen35moe), Mellum 2 (mellum), Qwen3 MoE (qwen3moe), LFM2 MoE (lfm2moe),\n"
             "          Laguna (laguna), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
             "  quants: all GGUF types (Q2_K..Q8_0, IQ1_S..IQ4_XS, TQ1_0/TQ2_0, MXFP4, F16/BF16, ...);\n"
@@ -2781,15 +2782,17 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; i++) rc |= quarry_rm(argv[i]);
         return rc;
     }
-    if (!strcmp(argv[1], "update")) {   // pull, rebuild and restart (when idle) through the installer
+    if (!strcmp(argv[1], "update") || !strcmp(argv[1], "uninstall")) {   // through the installer: update = download,
+        // rebuild and restart when idle; uninstall = remove the service, settings and the install (not the models)
+        const int un = argv[1][0] == 'u' && argv[1][1] == 'n';
         char exe[4096], sh[4200];
         ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
-        if (len <= 0) { perror("quarry update"); return 1; }
+        if (len <= 0) { perror(argv[1]); return 1; }
         exe[len] = 0;
         for (int up = 0; up < 3; up++) { char *sl = strrchr(exe, '/'); if (sl) *sl = 0; }   // <root>/quarry/build/quarry
         snprintf(sh, sizeof sh, "%s/install.sh", exe);
-        if (access(sh, R_OK)) { fprintf(stderr, "quarry update: %s not found (update with git pull and make)\n", sh); return 1; }
-        char *av[8] = {"bash", sh, "--update", NULL};
+        if (access(sh, R_OK)) { fprintf(stderr, "quarry %s: %s not found\n", argv[1], sh); return 1; }
+        char *av[8] = {"bash", sh, un ? "--uninstall" : "--update", NULL};
         int k = 3;
         for (int i = 2; i < argc && k < 7; i++) av[k++] = argv[i];   // e.g. --force
         av[k] = NULL;
