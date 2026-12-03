@@ -1095,10 +1095,10 @@ static int http_get(int port, const char *path, char *buf, size_t cap, int ms) {
 
 typedef struct { int state; char model[256]; int vision; double idle; } srv_t;   // state: 0 stopped, 1 ready, 2 busy
 
-static srv_t server_status(void) {
+static srv_t server_status_on(int port) {
     srv_t s = {0};
     char b[4096], v[64];
-    int r = http_get(conf_port(), "/v1/stats", b, sizeof b, 400);
+    int r = http_get(port, "/v1/stats", b, sizeof b, 400);
     if (r < 0) return s;
     if (r == 0 || !strchr(b, '{')) { s.state = 2; return s; }
     s.state = 1;
@@ -1107,6 +1107,7 @@ static srv_t server_status(void) {
     if (jget(b, b + strlen(b), "idle_s", v, sizeof v)) s.idle = atof(v);
     return s;
 }
+static srv_t server_status(void) { return server_status_on(conf_port()); }
 
 static int have_systemd(void) {
     char *av[] = {"systemctl", "--user", "show-environment", NULL};
@@ -1792,6 +1793,7 @@ static void autoupd_menu(void) {
 
 static void settings_menu(void) {
     int changed = 0, sel = 0;
+    const int port0 = conf_port();
     for (;;) {
         char cache[64], ctx[32] = "16384", ctxl[32], mm[4096] = "", pre[32] = "", pdir[8] = "x";
         if (!conf_get("QUARRY_CACHE_GB", cache, sizeof cache)) snprintf(cache, sizeof cache, "auto (from free RAM)");
@@ -1821,7 +1823,7 @@ static void settings_menu(void) {
         }
     }
     if (!changed) return;
-    srv_t st = server_status();
+    srv_t st = server_status_on(port0);   // a running server still listens on the port it started with
     if (!st.state) return;   // used on the next start
     if (st.state == 2) printf(A_ "  Quarry is answering a request right now: restarting stops it." N_ "\n");
     if (yes_no("Restart the server to use the new settings now?", st.state == 1)) {
