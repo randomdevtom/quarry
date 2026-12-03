@@ -146,6 +146,14 @@ static int eng_load(engine *e, const char *path, int n_ctx) {
         struct stat sb; uint64_t h = 1469598103934665603ull;
         for (const char *q = path; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ull;
         if (!stat(path, &sb)) h ^= (uint64_t)sb.st_size * 0x9E3779B97F4A7C15ull;
+        // settings that change the saved numbers: states made with fewer experts per token are not
+        // reused as exact under another setting
+        const char *ks[] = {"QUARRY_TOPK", "QUARRY_TOOL_TOPK"};
+        for (int i = 0; i < 2; i++) {
+            const char *v = getenv(ks[i]);
+            if (v && *v && strcmp(v, "0")) for (const char *q = ks[i]; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ull;
+            if (v && *v && strcmp(v, "0")) for (const char *q = v; *q; q++) h = (h ^ (unsigned char)*q) * 1099511628211ull;
+        }
         e->model_id = h;
     }
     e->lfm = !e->q35 && lfm_detect(path);
