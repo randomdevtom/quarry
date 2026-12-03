@@ -644,10 +644,56 @@ static void route(const lfm_cfg *c, const lfm_layer *L, const float *x, int K, i
 
 // MoE for T tokens: XN in, OUT [T][D]. Experts are processed in groups of up to n_used
 // (pinned while used), the ones already in RAM first.
+// nb experts whose weights are at hand: every token routed to them, gate+up in one parallel
+// region, down in another; outputs go to s->eo by (token, slot)
+static void run_experts(lfm_model *m, const lfm_layer *L, scratch *s, int T, qin **qx, const int *es,
+                        const uint8_t *const *gw, const uint8_t *const *uw, const uint8_t *const *dw, int nb) {
+    const lfm_cfg *c = &m->c;
+    const int D = c->n_embd, F = c->n_ff_exp, K = c->n_used;
+    int tk[16][TMAX], sl[16][TMAX], cntb[16], off[17];
+    qin *qi[16][TMAX];
+    mm_job jobs[32];
+    int nj = 0, big_e[16];
+    off[0] = 0;
+    for (int b = 0; b < nb; b++) {
+        const int e = es[b];
+        int n = 0;   // tokens routed to e, and their slot
+        for (int t = 0; t < T; t++)
+            for (int j = 0; j < K; j++) if (s->sel[t * 16 + j] == e) { tk[b][n] = t; sl[b][n++] = j; }
+        cntb[b] = n;
+        off[b + 1] = off[b] + n;
+        big_e[b] = mm_batched(n);
+        if (big_e[b]) {   // many tokens: gather their inputs, batched matmul
+            for (int i = 0; i < n; i++) memcpy(s->gx + (size_t)i * D, s->xn + (size_t)tk[b][i] * D, D * 4);
+            mmf(&L->gate_exps, gw[b], s->gx, D, n, s->eg + (size_t)off[b] * F, F);
+            mmf(&L->up_exps, uw[b], s->gx, D, n, s->eh + (size_t)off[b] * F, F);
+            continue;
+        }
+        for (int i = 0; i < n; i++) qi[b][i] = qx[tk[b][i]];
+        jobs[nj++] = (mm_job){&L->gate_exps, gw[b], s->eg + (size_t)off[b] * F, F, F, qi[b], n};
+        jobs[nj++] = (mm_job){&L->up_exps, uw[b], s->eh + (size_t)off[b] * F, F, F, qi[b], n};
+    }
+    if (nj) mm_multi(jobs, nj);
+    nj = 0;
+    for (int b = 0; b < nb; b++) {
+        for (int i = 0; i < cntb[b]; i++) {
+            float *g = s->eg + (size_t)(off[b] + i) * F;
+            silu_mul(g, s->eh + (size_t)(off[b] + i) * F, F);
+            if (!big_e[b]) qi[b][i] = qset_set(&s->qb, off[b] + i, g, F);
+        }
+        if (big_e[b]) mmf(&L->down_exps, dw[b], s->eg + (size_t)off[b] * F, F, cntb[b], s->eob + (size_t)off[b] * D, D);
+        else jobs[nj++] = (mm_job){&L->down_exps, dw[b], s->eob + (size_t)off[b] * D, D, D, qi[b], cntb[b]};
+    }
+    if (nj) mm_multi(jobs, nj);
+    for (int b = 0; b < nb; b++)
+        for (int i = 0; i < cntb[b]; i++)
+            memcpy(s->eo + ((size_t)tk[b][i] * K + sl[b][i]) * D, s->eob + (size_t)(off[b] + i) * D, D * 4);
+}
+
 static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
     const lfm_cfg *c = &m->c;
     const lfm_layer *L = &m->layers[l];
-    const int D = c->n_embd, F = c->n_ff_exp, K = c->n_used, E = c->n_expert;
+    const int D = c->n_embd, K = c->n_used, E = c->n_expert;
     double t0 = lnow();
     for (int t = 0; t < T; t++) route(c, L, s->xn + (size_t)t * D, K, s->sel + t * 16, s->w + t * 16);
     if (m->prefetch_on && T == 1 && l > c->n_dense) {
@@ -664,6 +710,45 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
     t0 = lnow();
     qin *qx[TMAX];
     for (int t = 0; t < T; t++) qx[t] = qset_set(&s->qa, t, s->xn + (size_t)t * D, D);
+    // a prompt uses nearly every expert of every layer in each chunk: through the LRU that sweep
+    // evicts what the next chunk needs (1275 tokens with 70% of experts cached read 21GB from the
+    // SSD). Instead, experts already in RAM are used in place and the rest are read into staging
+    // slots that never evict anything (as in the Qwen path). QUARRY_LFM_PF_LRU=1: the old way.
+    static int pf_lru = -1;
+    if (pf_lru < 0) pf_lru = getenv("QUARRY_LFM_PF_LRU") != NULL;
+    if (T > 1 && !pf_lru) {
+        const uint8_t *gw[16], *uw[16], *dw[16];
+        int es[16], nb = 0, miss[256], nm = 0;
+        for (int k = 0; k < nu; k++) {
+            if (!experts_try_pin(m->experts, l, used[k], &gw[nb], &uw[nb], &dw[nb])) { miss[nm++] = used[k]; continue; }
+            es[nb++] = used[k];
+            if (nb == 8) {
+                run_experts(m, L, s, T, qx, es, gw, uw, dw, nb);
+                for (int b = 0; b < nb; b++) experts_release(m->experts, l, es[b]);
+                nb = 0;
+            }
+        }
+        if (nb) { run_experts(m, L, s, T, qx, es, gw, uw, dw, nb); for (int b = 0; b < nb; b++) experts_release(m->experts, l, es[b]); }
+        int hq[256], issued = 0;
+#define TOPUP() while (issued < nm) { const int h_ = experts_stream(m->experts, l, miss[issued]); if (h_ < 0) break; hq[issued++] = h_; }
+        TOPUP();
+        for (int i = 0; i < nm; i++) {
+            if (i >= issued) {   // no staging slot: load it through the cache
+                experts_begin_layer(m->experts, l, &miss[i], 1);
+                experts_wait_any(m->experts, l, &miss[i], 1);
+                experts_get(m->experts, l, miss[i], &gw[0], &uw[0], &dw[0]);
+                run_experts(m, L, s, T, qx, &miss[i], gw, uw, dw, 1);
+                experts_release(m->experts, l, miss[i]);   // the pin from begin_layer
+                TOPUP();
+                continue;
+            }
+            experts_stream_get(m->experts, hq[i], &gw[0], &uw[0], &dw[0]);
+            run_experts(m, L, s, T, qx, &miss[i], gw, uw, dw, 1);
+            experts_stream_done(m->experts, hq[i]);
+            TOPUP();
+        }
+#undef TOPUP
+    } else {
     const int G = K;   // experts per pinned group
     for (int g0 = 0; g0 < nu; g0 += G) {
         const int ng = nu - g0 < G ? nu - g0 : G;
@@ -688,52 +773,17 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
                 experts_wait_any(m->experts, l, rest, nr);
                 continue;
             }
-            // all ready experts of the group together: gate+up in one region, down in another
-            int tk[16][TMAX], sl[16][TMAX], cntb[16], off[17];
             const uint8_t *gw[16], *uw[16], *dw[16];
-            qin *qi[16][TMAX];
-            mm_job jobs[32];
-            int nj = 0, big_e[16];
-            off[0] = 0;
+            int es[16];
+            for (int b = 0; b < nb; b++) { es[b] = grp[bl[b]]; experts_get(m->experts, l, es[b], &gw[b], &uw[b], &dw[b]); }
+            run_experts(m, L, s, T, qx, es, gw, uw, dw, nb);
             for (int b = 0; b < nb; b++) {
-                const int e = grp[bl[b]];
-                experts_get(m->experts, l, e, &gw[b], &uw[b], &dw[b]);
-                int n = 0;   // tokens routed to e, and their slot
-                for (int t = 0; t < T; t++)
-                    for (int j = 0; j < K; j++) if (s->sel[t * 16 + j] == e) { tk[b][n] = t; sl[b][n++] = j; }
-                cntb[b] = n;
-                off[b + 1] = off[b] + n;
-                big_e[b] = mm_batched(n);
-                if (big_e[b]) {   // many tokens: gather their inputs, batched matmul
-                    for (int i = 0; i < n; i++) memcpy(s->gx + (size_t)i * D, s->xn + (size_t)tk[b][i] * D, D * 4);
-                    mmf(&L->gate_exps, gw[b], s->gx, D, n, s->eg + (size_t)off[b] * F, F);
-                    mmf(&L->up_exps, uw[b], s->gx, D, n, s->eh + (size_t)off[b] * F, F);
-                    continue;
-                }
-                for (int i = 0; i < n; i++) qi[b][i] = qx[tk[b][i]];
-                jobs[nj++] = (mm_job){&L->gate_exps, gw[b], s->eg + (size_t)off[b] * F, F, F, qi[b], n};
-                jobs[nj++] = (mm_job){&L->up_exps, uw[b], s->eh + (size_t)off[b] * F, F, F, qi[b], n};
-            }
-            if (nj) mm_multi(jobs, nj);
-            nj = 0;
-            for (int b = 0; b < nb; b++) {
-                for (int i = 0; i < cntb[b]; i++) {
-                    float *g = s->eg + (size_t)(off[b] + i) * F;
-                    silu_mul(g, s->eh + (size_t)(off[b] + i) * F, F);
-                    if (!big_e[b]) qi[b][i] = qset_set(&s->qb, off[b] + i, g, F);
-                }
-                if (big_e[b]) mmf(&L->down_exps, dw[b], s->eg + (size_t)off[b] * F, F, cntb[b], s->eob + (size_t)off[b] * D, D);
-                else jobs[nj++] = (mm_job){&L->down_exps, dw[b], s->eob + (size_t)off[b] * D, D, D, qi[b], cntb[b]};
-            }
-            if (nj) mm_multi(jobs, nj);
-            for (int b = 0; b < nb; b++) {
-                for (int i = 0; i < cntb[b]; i++)
-                    memcpy(s->eo + ((size_t)tk[b][i] * K + sl[b][i]) * D, s->eob + (size_t)(off[b] + i) * D, D * 4);
                 experts_release(m->experts, l, grp[bl[b]]);
                 done[bl[b]] = 1;
                 nd++;
             }
         }
+    }
     }
     // weighted sum in routing order (same result whatever order the experts arrived in)
     for (int t = 0; t < T; t++) {
