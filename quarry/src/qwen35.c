@@ -1378,9 +1378,13 @@ static void out_logits(q35_model *m, const float *const *xn, int T, float *const
                 cand[j] = r;
             }
         }
-        for (int j = 0; j < nc; j++) read_at(&m->g, rows + (size_t)j * O->row_bytes, O->row_bytes, O->file_off + (uint64_t)cand[j] * O->row_bytes);
         qin_need(&q[t], O->type);
-        for (int j = 0; j < nc; j++) L[cand[j]] = row_dot(O->type, rows + (size_t)j * O->row_bytes, O->cols, &q[t]);
+        // reads in parallel: a row not in the page cache costs an SSD round trip each
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int j = 0; j < nc; j++) {
+            read_at(&m->g, rows + (size_t)j * O->row_bytes, O->row_bytes, O->file_off + (uint64_t)cand[j] * O->row_bytes);
+            L[cand[j]] = row_dot(O->type, rows + (size_t)j * O->row_bytes, O->cols, &q[t]);
+        }
     }
 }
 
@@ -2332,9 +2336,19 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
     // long prompts: each query block attends to the first block, its top QUARRY_ATTN_BUDGET rows
     // by the block bound (max over its queries) and the last QUARRY_ATTN_RECENT rows before it
     const int sparse = m->sum_upto && !L->is_swa && S_all >= sp_cfg(2);
+    // score rows per thread, kept between layers and chunks (NQ * S_all floats: tens of MB at long
+    // context, which malloc would map fresh, zero-fault and unmap for every layer)
+    static float *att_keep[64];
+    static size_t att_cap[64];
     #pragma omp parallel
     {
-        float *att = aligned_alloc(64, ((size_t)NQ * S_all * 4 + 63) / 64 * 64);
+        const int tid_ = omp_get_thread_num();
+        const size_t att_n = ((size_t)NQ * S_all * 4 + 63) / 64 * 64;
+        float *att;
+        if (tid_ < 64) {
+            if (att_cap[tid_] < att_n) { free(att_keep[tid_]); att_keep[tid_] = aligned_alloc(64, att_n); att_cap[tid_] = att_n; }
+            att = att_keep[tid_];
+        } else att = aligned_alloc(64, att_n);
         float *Kf = aligned_alloc(64, (size_t)KB * HD * 4), *Vf = aligned_alloc(64, (size_t)KB * HD * 4);
         float *Kt = aligned_alloc(64, (size_t)KB * HD * 4);   // K block transposed: [HD][KB]
         float *acc = aligned_alloc(64, (size_t)NQ * HD * 4);
@@ -2506,7 +2520,8 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
                     for (int i = 0; i < HD; i++) o[i] = c->gated ? acc[(size_t)q * HD + i] * sigmoidf(gate[i]) : acc[(size_t)q * HD + i];
                 }
         }
-        free(att); free(Kf); free(Vf); free(Kt); free(acc); free(rl); free(bsc); free(btmp);
+        if (tid_ >= 64) free(att);
+        free(Kf); free(Vf); free(Kt); free(acc); free(rl); free(bsc); free(btmp);
     }
     q35_mp[7] += qnow() - tcore;
     mm(&L->wo, AO, NH * HD, T, b->R, D);
@@ -2648,12 +2663,17 @@ static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, in
         double t0 = qnow();
         if (L->is_attn) { pf_attention(m, L, m->attn_idx[l], b, T, pos0); q35_prof[1] += qnow() - t0; }
         else { pf_delta_net(m, L, m->rec_idx[l], b, T); q35_prof[0] += qnow() - t0; }
-        for (size_t i = 0; i < (size_t)T * D; i++) b->X[i] += b->R[i];
         #pragma omp parallel for schedule(static)
-        for (int t = 0; t < T; t++) rmsnorm(b->XN + (size_t)t * D, b->X + (size_t)t * D, L->post_norm, D, c->eps);
+        for (int t = 0; t < T; t++) {   // residual, then the norm (one pass per token row)
+            float *x = b->X + (size_t)t * D;
+            const float *r = b->R + (size_t)t * D;
+            for (int i = 0; i < D; i++) x[i] += r[i];
+            rmsnorm(b->XN + (size_t)t * D, x, L->post_norm, D, c->eps);
+        }
         t0 = qnow();
         pf_moe(m, l, b, T);
         q35_prof[3] += qnow() - t0;
+        #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < (size_t)T * D; i++) b->X[i] += b->R[i];
     }
     if (m->mtp_fill && tokens) mtp_kv_chunk(m, tokens, b->X, T, pos0);
