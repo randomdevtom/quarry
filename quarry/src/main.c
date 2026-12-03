@@ -2300,6 +2300,42 @@ static int emit_http(const char *t, void *ud) {
     return bad;
 }
 
+// a request header's value (case-insensitive name, headers only: never the body), or NULL
+static const char *hdr_find(const char *buf, const char *end, const char *name) {
+    const size_t nl = strlen(name);
+    for (const char *p = strstr(buf, "\r\n"); p && p + 2 < end; p = strstr(p + 2, "\r\n")) {
+        const char *h = p + 2;
+        if ((size_t)(end - h) > nl && !strncasecmp(h, name, nl) && h[nl] == ':') {
+            h += nl + 1;
+            while (*h == ' ' || *h == '\t') h++;
+            return h;
+        }
+    }
+    return NULL;
+}
+// the host part of "http://host:port" or "host:port" ("[::1]:8090" -> "::1")
+static void host_of(const char *v, char *out, size_t n) {
+    size_t ll = strcspn(v, "\r\n");   // this header line only
+    const char *s = strstr(v, "://");
+    s = s && (size_t)(s - v) < ll ? s + 3 : v;
+    size_t k = 0;
+    if (*s == '[') { s++; while (*s && *s != ']' && k + 1 < n) out[k++] = *s++; }
+    else while (*s && *s != ':' && *s != '/' && *s != '\r' && *s != '\n' && k + 1 < n) out[k++] = *s++;
+    out[k] = 0;
+}
+// browsers: only pages from this machine or from the host the page itself was served from may
+// call the API (any website could otherwise send prompts and read /v1/job?last=1). Clients that
+// are not browsers send no Origin and are not affected. QUARRY_CORS=* allows every origin.
+static int origin_ok(const char *origin, const char *host) {
+    if (!origin) return 1;
+    const char *any = getenv("QUARRY_CORS");
+    if (any && !strcmp(any, "*")) return 1;
+    char oh[256], hh[256] = "";
+    host_of(origin, oh, sizeof oh);
+    if (host) host_of(host, hh, sizeof hh);
+    return !strcmp(oh, "localhost") || !strncmp(oh, "127.", 4) || !strcmp(oh, "::1") || (hh[0] && !strcasecmp(oh, hh));
+}
+
 static void handle(engine *e, int fd) {
     // read headers + body
     size_t cap = 1 << 16, len = 0;
@@ -2314,8 +2350,9 @@ static void handle(engine *e, int fd) {
         buf[len] = 0;
         char *he = strstr(buf, "\r\n\r\n");
         if (he) {
-            char *cl = strcasestr(buf, "content-length:");
-            clen = cl ? atol(cl + 15) : 0;
+            const char *cl = hdr_find(buf, he + 2, "content-length");
+            clen = cl ? atol(cl) : 0;
+            if (clen < 0 || clen > (256L << 20)) { free(buf); return; }   // no request is that big
             size_t need = (he + 4 - buf) + clen;
             while (len < need) {
                 if (len + 1 >= cap) { size_t off = he - buf; buf = realloc(buf, cap *= 2); he = buf + off; }
@@ -2330,8 +2367,23 @@ static void handle(engine *e, int fd) {
     }
     char method[8] = {0}, path[256] = {0};
     sscanf(buf, "%7s %255s", method, path);
-    const char *cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n";
-    char hdr[512];
+    char cors[640] = "";
+    {
+        const char *hend = body ? body : buf + len;
+        const char *og = hdr_find(buf, hend, "origin"), *ho = hdr_find(buf, hend, "host");
+        char ov[300] = "";
+        if (og) { size_t k = 0; while (og[k] && og[k] != '\r' && og[k] != '\n' && k + 1 < sizeof ov) { ov[k] = og[k]; k++; } ov[k] = 0; }
+        if (og && !origin_ok(ov, ho)) {
+            const char *b = "{\"error\":\"cross-origin requests from this site are not allowed (QUARRY_CORS=* allows them)\"}";
+            char h2[256];
+            int n = snprintf(h2, sizeof h2, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", strlen(b));
+            send_all(fd, h2, n); send_all(fd, b, strlen(b));
+            free(buf);
+            return;
+        }
+        if (og) snprintf(cors, sizeof cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\nAccess-Control-Allow-Headers: *\r\n", ov);
+    }
+    char hdr[1024];
     if (!strcmp(method, "OPTIONS")) {
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 204 No Content\r\nConnection: close\r\n%sContent-Length: 0\r\n\r\n", cors);
         send_all(fd, hdr, n);
