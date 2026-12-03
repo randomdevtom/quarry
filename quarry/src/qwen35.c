@@ -1159,6 +1159,30 @@ static void moe(q35_model *m, int l, const float *xn, const float *xn_next, floa
             for (int q = 0; q < (m->pred_n ? m->pred_n : K); q++) m->pred_correct += m->pred[l * 16 + q] == sel[j];
         m->pred_total += K;
     }
+    // QUARRY_PRED2_STAT=1 (research): how well layer l's input predicts layer l+2's experts,
+    // i.e. whether prefetching two layers ahead could work; printed to stderr
+    static int p2 = -1;
+    static int pred2[64 * 16];
+    static uint64_t p2_ok, p2_n;
+    if (p2 < 0) p2 = getenv("QUARRY_PRED2_STAT") != NULL;
+    if (p2 && l < 64) {
+        if (l >= 2) {
+            for (int j = 0; j < K; j++) for (int q = 0; q < K; q++) p2_ok += pred2[l * 16 + q] == sel[j];
+            p2_n += K;
+            if (p2_n % (K * 4000) == 0) fprintf(stderr, "[pred: next layer %.1f%%, two ahead %.1f%%]\n", 100.0 * m->pred_correct / (m->pred_total + 1e-9), 100.0 * p2_ok / p2_n);
+        }
+        if (xn_next && l + 2 < c->n_layer && l + 2 < 64) { float pw[16]; route(&m->layers[l + 2], xn_next, c, K, pred2 + (l + 2) * 16, pw); }
+    }
+    // QUARRY_PF_AHEAD2=N (opt-in, unmeasured with a full cache): also prefetch the N most likely
+    // experts of layer l+2, guessed from this layer's input (59% right vs 69% for l+1, measured
+    // without speculation): twice the lead time for those reads, more wasted SSD reads
+    static int ahead2 = -1;
+    if (ahead2 < 0) { ahead2 = getenv("QUARRY_PF_AHEAD2") ? atoi(getenv("QUARRY_PF_AHEAD2")) : 0; if (ahead2 > 16) ahead2 = 16; }
+    if (ahead2 > 0 && m->prefetch_on && !m->gpu && xn_next && l + 2 < c->n_layer) {
+        int g2[16]; float pw[16];
+        route(&m->layers[l + 2], xn_next, c, ahead2, g2, pw);
+        experts_prefetch(m->experts, l + 2, g2, ahead2);
+    }
     // experts in VRAM run on the GPU (started below, finished at the end); the CPU does the rest
     int gslot[16], ng = 0;
     float gwt[16];

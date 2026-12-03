@@ -207,7 +207,7 @@ int lag_load(lag_model *m, const char *path, int n_ctx) {
         L->wg = mat(g, NM("attn_gate.weight"), 1);
         L->q_norm = f32(g, NM("attn_q_norm.weight"));
         L->k_norm = f32(g, NM("attn_k_norm.weight"));
-        if (L->wq.rows != L->n_head * c->hd || L->wg.rows != L->n_head || L->wk.rows != c->n_head_kv * c->hd || L->n_head % c->n_head_kv) {
+        if (L->wq.rows != L->n_head * c->hd || L->wg.rows != L->n_head || L->wk.rows != c->n_head_kv * c->hd || L->n_head % c->n_head_kv || L->n_head / c->n_head_kv > 8) {
             fprintf(stderr, "laguna: bad attention shapes in layer %d (per-element gate not supported)\n", l);
             return -1;
         }
@@ -256,9 +256,13 @@ int lag_load(lag_model *m, const char *path, int n_ctx) {
     for (int l = 0; l < NL; l++) {
         lag_layer *L = &m->layers[l];
         qmat *M[3] = {&L->gate_exps, &L->up_exps, &L->down_exps};
-        // experts stay Q4_K by default: repacking every expert read from SSD costs CPU the
-        // two-core decode needs (measured 5.05 vs 6.05 tok/s); QUARRY_KR_EXPERTS=1 repacks them
-        for (int k = 0; k < 3 && L->is_moe; k++) if (M[k]->type == GT_Q4_K && use_kr() && getenv("QUARRY_KR_EXPERTS")) M[k]->type = GT_Q4_KR;
+        // experts were kept Q4_K because the repack of every expert read from the SSD cost the
+        // two-core decode CPU (measured 5.05 vs 6.05 tok/s with the scalar repack). The repack is
+        // now vectorized (15x faster), so they are repacked by default like LFM2's (unmeasured on
+        // Laguna since); QUARRY_KR_EXPERTS=0 keeps them Q4_K
+        static int kr_exp = -1;
+        if (kr_exp < 0) kr_exp = !(getenv("QUARRY_KR_EXPERTS") && !strcmp(getenv("QUARRY_KR_EXPERTS"), "0"));
+        for (int k = 0; k < 3 && L->is_moe; k++) if (M[k]->type == GT_Q4_K && use_kr() && kr_exp) M[k]->type = GT_Q4_KR;
     }
     expert_src src = {g->fd, g->file_size, NL, c->n_expert, 3, off, bytes,
                       &m->expert_bytes_read, &m->expert_loads, 2 * c->n_used, NULL, expert_fixup, m};

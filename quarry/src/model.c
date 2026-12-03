@@ -79,6 +79,13 @@ int model_load(qmodel *m, const char *path, int n_ctx) {
     c->rope_base = qg_get_float(g, "qwen3moe.rope.freq_base", 1e6);
     c->rms_eps = qg_get_float(g, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6);
     c->n_ctx = n_ctx;
+    // the kernels below are written for these shapes (fixed-size head buffers and tiles)
+    if (c->head_dim != 128 || !c->n_head_kv || c->n_head % c->n_head_kv || c->n_head / c->n_head_kv > 8 ||
+        c->n_expert_used < 1 || c->n_expert_used > 16 || c->n_ff_exp % QK_K || c->n_embd % QK_K) {
+        fprintf(stderr, "qwen3moe: unsupported shape (head_dim %d, heads %d/%d, experts used %d)\n",
+                c->head_dim, c->n_head, c->n_head_kv, c->n_expert_used);
+        return -1;
+    }
 
     m->tok_embd = load_mat(g, "token_embd.weight", 0);  // rows read on demand
     c->n_vocab = m->tok_embd.rows;
@@ -433,11 +440,11 @@ float *model_forward(qmodel *m, int token, int pos) {
                 kin_need(&kd[j], dt);
             }
             double _ts = qt_now(); qt_dbg[1] += _ts - _tg;
-            float *O = m->eo;                        // [nb][D]
+            float *O = m->eo;                        // slot k holds expert sel[k]'s output
             #pragma omp parallel for schedule(static)
             for (int r = 0; r < nb * D; r++) {
                 int j = r / D, rr = r % D;
-                O[r] = kdot(dt, F, dw[j] + rr * drb, &kd[j]);
+                O[(size_t)bl[j] * D + rr] = kdot(dt, F, dw[j] + rr * drb, &kd[j]);
             }
             qt_dbg[2] += qt_now() - _ts;
             if (nb == 8) { qt_dbg[21] += qt_now() - _tc; qt_dbg[22] += 8; } else if (nb == 1) { qt_dbg[23] += qt_now() - _tc; qt_dbg[24] += 1; }
@@ -445,10 +452,13 @@ float *model_forward(qmodel *m, int token, int pos) {
             qt_prof[7] += nb;
             for (int j = 0; j < nb; j++) {
                 experts_release(m->experts, l, sel[bl[j]]);
-                const float w = wsel[bl[j]];
-                for (int i = 0; i < D; i++) m->xb2[i] += w * O[j * D + i];
                 done[bl[j]] = 1;
             }
+        }
+        // in routing order, not SSD arrival order: the output no longer depends on I/O timing
+        for (int k = 0; k < Ke; k++) {
+            const float w = wsel[k], *o = m->eo + (size_t)k * D;
+            for (int i = 0; i < D; i++) m->xb2[i] += w * o[i];
         }
         qt_prof[3] += qt_now() - _te;
         for (int i = 0; i < D; i++) m->x[i] += m->xb2[i];

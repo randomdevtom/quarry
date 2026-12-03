@@ -97,6 +97,7 @@ int ink_load(ink_model *m, const char *path, int n_ctx) {
     c->n_passes = qg_get_int(g, K("loop.count"), 1);
     c->gate_rank = qg_get_int(g, K("loop.gate_rank"), 64);
     c->block = qg_get_int(g, K("attn_res.block_size"), 6);
+    if (c->block < 1) c->block = 1;
     c->n_conv = qg_get_int(g, K("shortconv.l_cache"), 4);
     c->n_rel = qg_get_int(g, K("attention.relative_length"), 16);
     c->rel_extent = qg_get_int(g, K("attention.relative_extent"), 1024);
@@ -112,6 +113,7 @@ int ink_load(ink_model *m, const char *path, int n_ctx) {
     c->softcap = qg_get_float(g, K("final_logit_softcapping"), 0);
     c->n_ctx = n_ctx;
     c->n_slots = c->n_phys + (c->n_passes - 1) * (c->loop_end - c->loop_start);
+    if ((c->n_slots + c->block - 1) / c->block + 1 > 8) { fprintf(stderr, "inkling: too many residual blocks (%d layers, block %d)\n", c->n_slots, c->block); return -1; }
     if (c->n_slots > INK_MAX_SLOTS || c->n_conv != 4) { fprintf(stderr, "inkling: unsupported shape\n"); return -1; }
 
     m->tok_embd = mat(g, "token_embd.weight", 0);
@@ -405,6 +407,7 @@ typedef struct {
     block_q8_K *kq[3];
     int8_t *aq[3]; float *ad[3]; int32_t *as[3];
     float *gub, *actb, *eob, *eok, *adb; block_q8_K *kqb; int8_t *aqb; int32_t *asb;   // batched experts
+    int tab_n;                 // entries per head in tab
 } ink_scratch;
 
 static ink_scratch *scratch(const ink_cfg *c) {
@@ -421,7 +424,9 @@ static ink_scratch *scratch(const ink_cfg *c) {
     S.q = xalloc(qd * 4); S.k = xalloc(kvd * 4); S.v = xalloc(kvd * 4);
     S.r = xalloc(c->n_head * c->n_rel * 4); S.dk = xalloc(256 * 4); S.dv = xalloc(256 * 4);
     S.sink = xalloc(c->n_head * 4); S.att = xalloc(qd * 4); S.gate = xalloc(qd * 4); S.o = xalloc(D * 4);
-    S.tab = xalloc((size_t)c->n_head * (c->rel_extent + 1) * 4);
+    // sliding layers index the table up to n_swa, the others up to rel_extent
+    S.tab_n = (c->n_swa > c->rel_extent ? c->n_swa : c->rel_extent) + 1;
+    S.tab = xalloc((size_t)c->n_head * S.tab_n * 4);
     S.sc = xalloc((size_t)c->n_head * (c->n_ctx + 1) * 4);
     S.mixed = xalloc(3 * D * 4); S.h = xalloc(D * 4); S.moe = xalloc(D * 4); S.eo = xalloc(D * 4);
     S.gu = xalloc(2 * c->n_ff * 4); S.act = xalloc(c->n_ff * 4);
@@ -674,7 +679,7 @@ static void layer(ink_model *m, int slot, int ip, float *cur, blockset *B, const
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < NH; h++) {
         // relative bias table for this head: tab[idx] = rel_bias[idx] . r_h - sink_h, tab[extent] = -sink_h
-        float *tab = S->tab + (size_t)h * (c->rel_extent + 1);
+        float *tab = S->tab + (size_t)h * S->tab_n;
         const float *rh = S->r + h * NR;
         const int nt = pos + 1 < extent ? pos + 1 : extent;
         for (int i = 0; i < nt; i++) tab[i] = dotf(L->rel_bias + (size_t)i * NR, rh, NR) - S->sink[h];
