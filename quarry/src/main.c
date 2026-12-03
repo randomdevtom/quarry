@@ -788,7 +788,7 @@ static float sample_prob(engine *e, const float *lg, float temp, float top_p, in
     return 0;
 }
 
-typedef struct { int prompt_tokens, gen_tokens; double t_prompt, t_gen; } gen_stats;
+typedef struct { int prompt_tokens, gen_tokens; double t_prompt, t_gen; int max_eff; } gen_stats;   // max_eff: max_tokens after the context clamp
 
 #ifdef QUARRY_VISION
 // prompt with images: mtmd splits it into text and image chunks. Image tokens get a pseudo id
@@ -939,6 +939,7 @@ static void eng_generate(engine *e, const char *prompt, int max_tokens, float te
         }
     }
     if (max_tokens > e->n_ctx - n) max_tokens = e->n_ctx - n;
+    st->max_eff = max_tokens;
     st->prompt_tokens = n;
     if (getenv("QUARRY_STATS")) {   // decode-only profile
         experts_reset_stats(eng_experts(e));
@@ -1678,6 +1679,54 @@ static char *tool_param_type(const char *tools, const char *fn, const char *para
 }
 
 // one parameter value as JSON: typed values stay raw when they parse, everything else is a string
+// strict JSON value check (RFC 8259): returns the end of the value, or NULL if not valid JSON.
+// Raw values go into the arguments string as is, and a client's JSON.parse must accept them.
+static const char *jv_ws(const char *s) { while (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r') s++; return s; }
+static const char *json_valid(const char *s, int depth) {
+    s = jv_ws(s);
+    if (depth > 64) return NULL;
+    if (*s == '{' || *s == '[') {
+        const char close = *s == '{' ? '}' : ']';
+        s = jv_ws(s + 1);
+        if (*s == close) return s + 1;
+        for (;;) {
+            if (close == '}') {
+                if (*s != '"' || !(s = json_valid(s, depth + 1))) return NULL;
+                s = jv_ws(s);
+                if (*s++ != ':') return NULL;
+            }
+            if (!(s = json_valid(s, depth + 1))) return NULL;
+            s = jv_ws(s);
+            if (*s == ',') { s = jv_ws(s + 1); continue; }
+            return *s == close ? s + 1 : NULL;
+        }
+    }
+    if (*s == '"') {
+        for (s++; *s != '"'; s++) {
+            if (!*s || (unsigned char)*s < 0x20) return NULL;
+            if (*s == '\\') {
+                s++;
+                if (*s == 'u') { for (int i = 1; i <= 4; i++) if (!isxdigit((unsigned char)s[i])) return NULL; s += 4; }
+                else if (!strchr("\"\\/bfnrt", *s) || !*s) return NULL;
+            }
+        }
+        return s + 1;
+    }
+    if (!strncmp(s, "true", 4)) return s + 4;
+    if (!strncmp(s, "false", 5)) return s + 5;
+    if (!strncmp(s, "null", 4)) return s + 4;
+    // number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+    const char *p = s;
+    if (*p == '-') p++;
+    if (*p == '0') p++;
+    else if (*p >= '1' && *p <= '9') while (isdigit((unsigned char)*p)) p++;
+    else return NULL;
+    if (*p == '.') { p++; if (!isdigit((unsigned char)*p)) return NULL; while (isdigit((unsigned char)*p)) p++; }
+    if (*p == 'e' || *p == 'E') { p++; if (*p == '+' || *p == '-') p++; if (!isdigit((unsigned char)*p)) return NULL; while (isdigit((unsigned char)*p)) p++; }
+    return p;
+}
+static int json_valid_all(const char *s) { const char *e = json_valid(s, 0); return e && !*jv_ws(e); }
+
 static void put_arg_value(sbuf *b, const char *val, const char *type) {
     const char *s = val;
     while (*s == ' ' || *s == '\n') s++;
@@ -1685,9 +1734,9 @@ static void put_arg_value(sbuf *b, const char *val, const char *type) {
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\n')) n--;
     char *t = strndup(s, n);
     int raw = 0;
-    if (!strcmp(type, "integer") || !strcmp(type, "number")) { char *e; strtod(t, &e); raw = n && !*e; }
+    if (!strcmp(type, "integer") || !strcmp(type, "number")) raw = n && (t[0] == '-' || isdigit((unsigned char)t[0])) && json_valid_all(t);
     else if (!strcmp(type, "boolean")) raw = !strcmp(t, "true") || !strcmp(t, "false");
-    else if (!strcmp(type, "object") || !strcmp(type, "array")) raw = n && (t[0] == '{' || t[0] == '[') && !*skip_ws(json_skip(t));
+    else if (!strcmp(type, "object") || !strcmp(type, "array")) raw = n && (t[0] == '{' || t[0] == '[') && json_valid_all(t);
     else if (!strcmp(type, "null")) raw = !strcmp(t, "null");
     if (raw) sb_put(b, t);
     else {
@@ -2675,7 +2724,7 @@ static void handle(engine *e, int fd) {
         fprintf(stderr, "[req: %d msgs, %d prompt tok (%.1fs), %d gen tok, %.2f tok/s]\n", nm, st.prompt_tokens,
                 st.t_prompt, st.gen_tokens, st.gen_tokens / (st.t_gen > 0 ? st.t_gen : 1));
         if (q35_lite_tokens) { fprintf(stderr, "[tool output read with %d experts: %llu tokens]\n", q35_lite_k, (unsigned long long)q35_lite_tokens); q35_lite_tokens = 0; }
-        const char *finish = rc.cancelled ? "cancelled" : st.gen_tokens >= max_tokens ? "length" : "stop";
+        const char *finish = rc.cancelled ? "cancelled" : st.gen_tokens >= (st.max_eff > 0 ? st.max_eff : max_tokens) ? "length" : "stop";   // the context can cut it before max_tokens
         if (rc.job[0]) {   // keep the reply for GET /v1/job
             snprintf(e->job_id, sizeof e->job_id, "%s", rc.job);
             free(e->job_content); free(e->job_reason);
