@@ -696,7 +696,23 @@ static void route_batch(const q35_layer *L, const float *XN, int T, const q35_cf
         float rl[8][512];
         const float *x[8];
         for (int a = 0; a < 8; a++) x[a] = XN + (size_t)(t0 + (a < nt ? a : 0)) * D;
-        for (int e = 0; e < NE; e++) {
+        int e = 0;
+        for (; e + 2 <= NE; e += 2) {   // two experts per pass: each token's input load serves both
+            const uint16_t *wr = L->router + (size_t)e * D, *wr2 = wr + D;
+            __m512 acc[8], acc2[8];
+            for (int a = 0; a < 8; a++) acc[a] = acc2[a] = _mm512_setzero_ps();
+            for (int i = 0; i < D; i += 16) {
+                const __m512 w = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(wr + i))), 16));
+                const __m512 w2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(wr2 + i))), 16));
+                for (int a = 0; a < 8; a++) {
+                    const __m512 xv = _mm512_loadu_ps(x[a] + i);
+                    acc[a] = _mm512_fmadd_ps(w, xv, acc[a]);
+                    acc2[a] = _mm512_fmadd_ps(w2, xv, acc2[a]);
+                }
+            }
+            for (int a = 0; a < nt; a++) { rl[a][e] = _mm512_reduce_add_ps(acc[a]); rl[a][e + 1] = _mm512_reduce_add_ps(acc2[a]); }
+        }
+        for (; e < NE; e++) {
             const uint16_t *wr = L->router + (size_t)e * D;
             __m512 acc[8];
             for (int a = 0; a < 8; a++) acc[a] = _mm512_setzero_ps();
