@@ -1154,10 +1154,24 @@ static int server_ctl(const char *what) {
     pid_path(pp, sizeof pp);
     if (strcmp(what, "start")) {   // stop / restart
         FILE *f = fopen(pp, "r");
-        if (f && fgets(line, sizeof line, f) && atoi(line) > 1) kill(atoi(line), SIGTERM);
+        pid_t old = f && fgets(line, sizeof line, f) ? atoi(line) : 0;
         if (f) fclose(f);
+        // only our own server (the pid may have been reused since), and wait until it is gone: a
+        // big model takes a while to unmap, and the new one could not bind the port meanwhile
+        if (old > 1) {
+            char pe[64], tgt[4096], me[4096];
+            snprintf(pe, sizeof pe, "/proc/%d/exe", (int)old);
+            const ssize_t tl = readlink(pe, tgt, sizeof tgt - 1);
+            self_exe(me, sizeof me);
+            if (tl > 0) {
+                tgt[tl] = 0;
+                if (!strcmp(tgt, me) || strstr(tgt, "quarry")) {
+                    kill(old, SIGTERM);
+                    for (int i = 0; i < 200 && !kill(old, 0); i++) usleep(50000);   // up to 10 s
+                }
+            }
+        }
         unlink(pp);
-        usleep(500000);
         if (!strcmp(what, "stop")) return 0;
     }
     char exe[4096], model[4096], port[16], ctx[16], log[4096];
@@ -1176,9 +1190,24 @@ static int server_ctl(const char *what) {
         int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644), nul = open("/dev/null", O_RDONLY);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
         if (nul >= 0) dup2(nul, 0);
+        // every KEY=VALUE of quarry.env, as systemd's EnvironmentFile= would (PREFIX_DIR,
+        // MODEL_DIRS, tuning flags ...), not only a few
         const char *keys[] = {"QUARRY_CACHE_GB", "QUARRY_MMPROJ", "QUARRY_GPU_GB", NULL};
-        char v[4096];
-        for (int i = 0; keys[i]; i++) { if (conf_get(keys[i], v, sizeof v)) setenv(keys[i], v, 1); else unsetenv(keys[i]); }
+        for (int i = 0; keys[i]; i++) unsetenv(keys[i]);
+        char cp[4096], line[4096];
+        conf_path(cp, sizeof cp);
+        FILE *cf = fopen(cp, "r");
+        while (cf && fgets(line, sizeof line, cf)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (line[0] == '#' || !eq || eq == line) continue;
+            *eq = 0;
+            char *v = eq + 1;
+            size_t vl = strlen(v);
+            if (vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { v[vl - 1] = 0; v++; }
+            setenv(line, v, 1);
+        }
+        if (cf) fclose(cf);
         char *av[] = {exe, "serve", "-m", model, "--host", "127.0.0.1", "--port", port, "-c", ctx, NULL};
         execv(exe, av);
         _exit(127);
