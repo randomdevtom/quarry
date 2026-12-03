@@ -634,6 +634,7 @@ static void pf_batch(qmodel *m, const int *tokens, int T, int pos0) {
         }
     for (int l = 0; l < c->n_layer; l++) {
         const qlayer *L = &m->layers[l];
+        if (quarry_poll) quarry_poll();   // the server answers the page/health/stats during long prompts
         // ---- attention ----
         t0 = qt_now();
         #pragma omp parallel for schedule(static)
