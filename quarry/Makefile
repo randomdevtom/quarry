@@ -47,6 +47,7 @@ test: build/quarry
 	$(CC) $(CFLAGS) $(CORE) tests/test_forward.c -o build/test_forward $(LDLIBS)
 	$(CC) $(CFLAGS) $(CORE) tests/test_inkling.c -o build/test_inkling $(LDLIBS)
 	$(CC) $(CFLAGS) src/qgguf.c src/quants.c tests/test_quants2.c -o build/test_quants2 $(LDLIBS)
+	$(CC) $(CFLAGS) $(CORE) tests/test_q35_spec.c -o build/test_q35_spec $(LDLIBS)
 	$(CC) $(CFLAGS) $(CORE) tests/test_q35.c -o build/test_q35 $(LDLIBS)
 	$(CC) $(CFLAGS) $(CORE) tests/test_lfm.c -o build/test_lfm $(LDLIBS)
 	$(CC) $(CFLAGS) $(CORE) tests/test_lag.c -o build/test_lag $(LDLIBS)

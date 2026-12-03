@@ -2426,6 +2426,13 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
     }
     }
     q35_mp[0] += qnow() - tm; tm = qnow();
+    // expert outputs are added in double: experts already in RAM go first, so the order changes
+    // with the cache; in double the float result practically never depends on it (each w * eo
+    // product is exact in double), so a prompt reads the same way every run
+    static double *RD; static size_t rd_cap;
+    if (rd_cap < (size_t)T * D) { free(RD); rd_cap = (size_t)T * D; RD = malloc(rd_cap * sizeof(double)); }
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < (size_t)T * D; i++) RD[i] = b->R[i];
     // routing per token (router dots are parallel inside route(); tokens one after another)
     route_batch(L, b->XN, T, c, K, b->sel, b->wsel);
     if (q35_lite && q35_lite_k > 0 && q35_lite_k < K) {
@@ -2492,14 +2499,18 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
             if (pass == 0) experts_release(m->experts, l, e);
             else experts_stream_done(m->experts, h);
             q35_mp[2 + pass] += qnow() - te;
-            for (int j = 0; j < n; j++) {
-                float *r = b->R + (size_t)b->tok[o0 + j] * D;
-                const float w = b->tokw[o0 + j], *eo = b->EO + (size_t)j * D;
-                for (int i = 0; i < D; i++) r[i] += w * eo[i];
+            #pragma omp parallel for schedule(static)
+            for (int j = 0; j < n; j++) {   // tokens of one expert are distinct: no write conflicts
+                double *r = RD + (size_t)b->tok[o0 + j] * D;
+                const double w = b->tokw[o0 + j];
+                const float *eo = b->EO + (size_t)j * D;
+                for (int i = 0; i < D; i++) r[i] += w * (double)eo[i];
             }
         }
     }
 #undef TOPUP
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < (size_t)T * D; i++) b->R[i] = (float)RD[i];
     m->expert_loads += nm;
 }
 
