@@ -1,5 +1,15 @@
 CC      ?= gcc
 CFLAGS  ?= -O3 -march=native -fopenmp -Wall
+# a CFLAGS from the environment (distro shells, makepkg) must not drop the CPU target or OpenMP:
+# the kernels need AVX-512, and without OpenMP everything runs on one thread
+ifeq ($(findstring -march,$(CFLAGS)),)
+override CFLAGS += -march=native
+endif
+ifeq ($(findstring -fopenmp,$(CFLAGS)),)
+override CFLAGS += -fopenmp
+endif
+# a failed recipe (e.g. python3 writing chat_html.h) must not leave a fresh, broken target
+.DELETE_ON_ERROR:
 LDLIBS  = -lm -lpthread
 # tokenizer: libllama. A recent llama.cpp is needed for Inkling 2 (inkling2_loop);
 # vendor/llama.cpp is used when it has been built, the system libllama otherwise.
@@ -59,6 +69,7 @@ ifneq ($(wildcard $(LLAMA_BIN)/libggml-cpu.so),)
 endif
 
 ref: tests/ref_dump.c tests/ref_logits.c
+	@mkdir -p build
 	$(CC) -O2 -Wno-deprecated-declarations tests/ref_dump.c -o build/ref_dump $(LLAMA_LIBS)
 	$(CC) -O2 -Wno-deprecated-declarations tests/ref_logits.c -o build/ref_logits $(LLAMA_LIBS)
 
