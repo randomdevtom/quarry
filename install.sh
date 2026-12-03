@@ -136,7 +136,18 @@ abspath() { local p="$1"; case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#\~/
 MODELS_DIR="$(abspath "$MODELS_DIR")"
 
 # ---------- build steps (install and update) ----------
+# build output goes to a log; on failure its end is shown (a bare "the build failed" says nothing)
+BUILD_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/quarry/build.log"
+logged() {
+  mkdir -p "$(dirname "$BUILD_LOG")"
+  if ! "$@" >>"$BUILD_LOG" 2>&1; then
+    printf '\n   %slast lines of %s:%s\n' "$D" "$BUILD_LOG" "$N" >&2
+    tail -n 30 "$BUILD_LOG" | sed 's/^/   | /' >&2
+    return 1
+  fi
+}
 build_llama() {
+  : >"$BUILD_LOG" 2>/dev/null || true
   local have=""
   [ -d "$LLAMA_DIR/.git" ] && have="$(git -C "$LLAMA_DIR" rev-parse HEAD 2>/dev/null || true)"
   if [ -f "$LLAMA_DIR/build/bin/libllama.so" ] && [ -f "$LLAMA_DIR/build/bin/libmtmd.so" ] && { [ -z "$have" ] || [ "$have" = "$LLAMA_COMMIT" ]; }; then
@@ -150,15 +161,15 @@ build_llama() {
   fi
   git -C "$LLAMA_DIR" fetch -q --depth 1 origin "$LLAMA_COMMIT"
   git -C "$LLAMA_DIR" checkout -q FETCH_HEAD
-  cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON \
+  logged cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF \
-        -DLLAMA_CURL=OFF >/dev/null
+        -DLLAMA_CURL=OFF || die "configuring llama.cpp failed (log: $BUILD_LOG)"
   printf '   %sthis takes a few minutes…%s\n' "$D" "$N"
-  cmake --build "$LLAMA_DIR/build" --target llama mtmd -j "$(nproc)" >/dev/null
+  logged cmake --build "$LLAMA_DIR/build" --target llama mtmd -j "$(nproc)" || die "building llama.cpp failed (log: $BUILD_LOG)"
   ok "built libllama and libmtmd (images)"
 }
 build_quarry() {
-  make -C "$QDIR" LLAMA_DIR="$LLAMA_DIR" -j "$(nproc)" >/dev/null || die "the build failed; the installed Quarry is unchanged"
+  logged make -C "$QDIR" LLAMA_DIR="$LLAMA_DIR" -j "$(nproc)" || die "the build failed (log: $BUILD_LOG)"
   ok "built $QDIR/build/quarry"
 }
 # a snapshot is built in $APP_HOME/new; once it builds, it replaces $APP
@@ -303,7 +314,7 @@ fi
 step "Checking this machine"
 [ "$(uname -s)" = Linux ] || die "Quarry runs on Linux only"
 [ "$(uname -m)" = x86_64 ] || die "Quarry needs an x86-64 CPU"
-grep -qw avx512_vnni /proc/cpuinfo || die "this CPU has no AVX-512 VNNI (needs Intel Ice Lake or newer, or AMD Zen 4 or newer)"
+grep -qw avx512_vnni /proc/cpuinfo || die "this CPU has no AVX-512 VNNI, which Quarry needs: Intel Ice Lake/Tiger Lake/Rocket Lake laptops and desktops, Xeon (Ice Lake-SP or newer), or AMD Zen 4/Zen 5. Most Intel 12th-15th gen Core CPUs (Alder Lake and later) do not have AVX-512"
 ok "CPU: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//') (AVX-512 VNNI)"
 MEM_GB=$(awk '/MemTotal/ {printf "%.1f", $2/1048576}' /proc/meminfo)
 ok "RAM: ${MEM_GB} GB"
@@ -506,7 +517,10 @@ printf '\n%s%sQuarry is ready.%s\n' "$G" "$B" "$N"
 [ "$SERVICE" = yes ] && echo "   Chat:      $URL"
 [ -n "$TS_URL" ] && echo "   Tailnet:   $TS_URL"
 echo "   API:       http://127.0.0.1:$PORT/v1  (OpenAI-compatible)"
-echo "   Menu:      quarry   (chat, models, settings, apps)"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) echo "   Menu:      quarry   (chat, models, settings, apps)" ;;
+  *) echo "   Menu:      $HOME/.local/bin/quarry   (chat, models, settings, apps; add ~/.local/bin to PATH for plain 'quarry')" ;;
+esac
 echo "   Models:    quarry pull qwen3.6:35b-a3b   ·   quarry list"
 echo "   Settings:  $CONF"
 [ "$SERVICE" = yes ] && echo "   Logs:      journalctl --user -u quarry -f"

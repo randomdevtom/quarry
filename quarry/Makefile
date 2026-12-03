@@ -26,8 +26,9 @@ CORE    = src/qgguf.c src/quants.c src/model.c src/experts.c src/inkling.c src/q
 
 all: build/quarry build/quarry-bench build/quarry-info
 
+# the chat page embedded as a C array (what `xxd -i` writes; python3 is needed anyway, xxd often isn't)
 src/chat_html.h: src/chat.html
-	xxd -i $< > $@
+	python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); print("unsigned char src_chat_html[] = {\n" + ",\n".join(", ".join("0x%02x" % b for b in d[i:i+12]) for i in range(0, len(d), 12)) + "\n};\nunsigned int src_chat_html_len = %d;" % len(d))' $< > $@
 
 build/quarry: $(CORE) src/main.c src/launch.c src/*.h src/chat_html.h
 	@mkdir -p build
