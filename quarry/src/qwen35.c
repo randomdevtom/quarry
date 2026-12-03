@@ -2520,7 +2520,13 @@ static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, in
 
 float *q35_prefill(q35_model *m, const int *tokens, int n, int pos0) {
     q35_kv_from(m, pos0);
-    if (n < 8 || getenv("QUARRY_PER_TOKEN")) {
+    // short prompts token by token: a batch reads the union of every token's experts (with 256
+    // experts, a 30-token batch touches nearly all of them, mostly from the SSD), while one
+    // token at a time reads 8 per token, mostly already cached. Measured on the i3: batches cost
+    // ~0.25s per token at ~30 tokens, single tokens ~0.17s. QUARRY_PF_MIN_TOKENS sets the switch.
+    static int pf_min = -1;
+    if (pf_min < 0) pf_min = getenv("QUARRY_PF_MIN_TOKENS") ? atoi(getenv("QUARRY_PF_MIN_TOKENS")) : 24;
+    if (n < (pf_min > 8 ? pf_min : 8) || getenv("QUARRY_PER_TOKEN")) {
         float *lg = NULL;
         for (int i = 0; i < n; i++) lg = q35_forward(m, tokens[i], pos0 + i);
         quarry_pf_done = pos0 + n;
