@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <poll.h>
 #include <ctype.h>
+#define QUARRY_STR_(x) #x
+#define QUARRY_STR(x) QUARRY_STR_(x)
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1123,18 +1125,24 @@ static char *json_str(const char *s, const char **end) {
         if (n + 8 >= cap) o = realloc(o, cap *= 2);
         if (*s == '\\') {
             s++;
+            if (!*s) break;   // a backslash at the very end (truncated body)
             switch (*s) {
             case 'n': o[n++] = '\n'; break; case 't': o[n++] = '\t'; break;
             case 'r': o[n++] = '\r'; break; case 'b': o[n++] = '\b'; break;
             case 'f': o[n++] = '\f'; break;
             case 'u': {
-                unsigned cp = strtoul((char[]){s[1], s[2], s[3], s[4], 0}, NULL, 16);
-                s += 4;
-                if (cp >= 0xD800 && cp <= 0xDBFF && s[1] == '\\' && s[2] == 'u') {
-                    unsigned lo = strtoul((char[]){s[3], s[4], s[5], s[6], 0}, NULL, 16);
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    s += 6;
-                }
+                // exactly 4 hex digits; a lone or broken surrogate becomes U+FFFD
+                const int h4 = isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2]) && isxdigit((unsigned char)s[3]) && isxdigit((unsigned char)s[4]);
+                unsigned cp = h4 ? strtoul((char[]){s[1], s[2], s[3], s[4], 0}, NULL, 16) : 0xFFFD;
+                if (h4) s += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    unsigned lo = 0;
+                    if (s[1] == '\\' && s[2] == 'u' && isxdigit((unsigned char)s[3]) && isxdigit((unsigned char)s[4]) &&
+                        isxdigit((unsigned char)s[5]) && isxdigit((unsigned char)s[6]))
+                        lo = strtoul((char[]){s[3], s[4], s[5], s[6], 0}, NULL, 16);
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); s += 6; }
+                    else cp = 0xFFFD;
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
                 if (cp < 0x80) o[n++] = cp;
                 else if (cp < 0x800) { o[n++] = 0xC0 | cp >> 6; o[n++] = 0x80 | (cp & 63); }
                 else if (cp < 0x10000) { o[n++] = 0xE0 | cp >> 12; o[n++] = 0x80 | ((cp >> 6) & 63); o[n++] = 0x80 | (cp & 63); }
@@ -2077,7 +2085,7 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
                  k ? "," : "", k, id, k, nesc);
         sb_put(&out, head); sb_put(&out, aesc); sb_put(&out, "\"}}");
         free(aesc); free(args.p); free(name);
-        if (!end) break;
+        if (!end) { k++; break; }   // counted: a lone call without </tool_call> is still a call
         p = end + 12;
     }
     sb_put(&out, "]");
@@ -2172,8 +2180,11 @@ static int serve_poll(req_ctx *r) {
     while (e->n_pend < 32 && poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
         int c = accept(e->listen_fd, NULL, NULL);
         if (c < 0) break;
-        struct timeval tv = {0, 500000};
+        struct timeval tv = {0, 500000}, stv = {5, 0};
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        // answered here, mid-generation: a client that stops reading (a sleeping phone) must not
+        // block the reply being written
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
         char b[4096] = {0};
         ssize_t n = recv(c, b, sizeof b - 1, MSG_PEEK);
         char method[8] = {0}, path[256] = {0};
@@ -2188,7 +2199,9 @@ static int serve_poll(req_ctx *r) {
             close(c);
         } else if (!strncmp(path, "/v1/cancel", 10)) {
             const char *id = strstr(path, "id=");
-            if (!id || !r->job[0] || !strcmp(id + 3, r->job)) r->cancelled = 1;
+            // no id: whatever runs; with an id: only that job (the chat page's Stop must not end
+            // another client's request)
+            if (!id || (r->job[0] && !strcmp(id + 3, r->job))) r->cancelled = 1;
             { char drain[4096]; (void)!recv(c, drain, sizeof drain, 0); }
             char resp[1024];
             int rn = snprintf(resp, sizeof resp, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: 11\r\n\r\n{\"ok\":true}", cors);
@@ -2215,7 +2228,7 @@ static int serve_poll(req_ctx *r) {
             send_all(c, body, bl);
             free(ec); free(er); free(body);
             close(c);
-        } else if (!strcmp(method, "GET") && strncmp(path, "/v1/job", 7)) {
+        } else if (!strcmp(method, "GET") && strncmp(path, "/v1/job", 7) && strncmp(path, "/v1/chat", 8) && strncmp(path, "/v1/completions", 15)) {
             // the page, health, stats, models: answer now (they don't generate) so the site
             // still opens while a long reply is being written
             tv.tv_usec = 0; tv.tv_sec = 5;
@@ -2262,7 +2275,12 @@ static int send_delta_field(req_ctx *r, const char *field, const char *t0, size_
                       "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\","
                       "\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"%s\"},\"finish_reason\":null}]}\n\n",
                       r->id, field, esc);
-    int bad = send(r->fd, msg, len, MSG_NOSIGNAL) <= 0;
+    // the whole frame or nothing more: after a short send the stream would carry half an event
+    int bad = r->broken;
+    for (int o = 0; !bad && o < len;) {
+        const ssize_t w = send(r->fd, msg + o, len - o, MSG_NOSIGNAL);
+        if (w <= 0) bad = 1; else o += (int)w;
+    }
     free(tmp); free(esc); free(msg);
     if (bad) r->broken = 1;
     return bad && !r->job[0];
@@ -2285,7 +2303,14 @@ static int emit_http(const char *t, void *ud) {
     r->acc_len += l;
     r->acc[r->acc_len] = 0;
     if (serve_poll(r)) return 1;
-    if (!r->stream) return 0;
+    if (!r->stream) {
+        // nothing is sent until the end: notice a client that gave up (timeout) and stop for it
+        if (!r->job[0] && r->fd > 0) {
+            struct pollfd p = {r->fd, POLLRDHUP, 0};
+            if (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r->broken = 1; return 1; }
+        }
+        return 0;
+    }
     if (r->in_call) {
         // the tool call being written: its raw text goes in a separate field (clients that know it
         // show progress, the others ignore it); the parsed call is still sent at the end
@@ -2466,9 +2491,9 @@ static void handle(engine *e, int fd) {
         const char *b = "{\"object\":\"list\",\"data\":[{\"id\":\"quarry\",\"object\":\"model\",\"owned_by\":\"local\"}]}";
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
-    } else if (!strcmp(path, "/v1/chat/completions") && body) {
+    } else if (!strcmp(path, "/v1/chat/completions") && body && !strcmp(method, "POST")) {
         const char *roles[MAX_MSGS], *contents[MAX_MSGS], *tcalls[MAX_MSGS];
-        int nm = 0;
+        int nm = 0, too_many = 0;
         const char *msgs = json_get(body, "messages");
         if (msgs && *(msgs = skip_ws(msgs)) == '[') {
             const char *v = msgs + 1;
@@ -2485,19 +2510,33 @@ static void handle(engine *e, int fd) {
                 v = skip_ws(json_skip(v));
                 if (*v == ',') v++; else break;
             }
+            too_many = nm == MAX_MSGS && *skip_ws(v) == '{';
+        }
+        if (!nm || too_many) {   // no usable messages, or more than fit: an error, not a reply to a cut prompt
+            for (int i = 0; i < nm; i++) { free((void *)roles[i]); free((void *)contents[i]); }
+            char eb[256];
+            const int bl = snprintf(eb, sizeof eb, "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\"}}",
+                                    too_many ? "too many messages (the limit is " QUARRY_STR(MAX_MSGS) ")" : "no messages: \\\"messages\\\" must be a non-empty array");
+            int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
+            send_all(fd, hdr, n);
+            send_all(fd, eb, bl);
+            free(buf);
+            return;
         }
         merge_leading_system(roles, contents, tcalls, &nm);
         const char *v;
         int max_tokens = (v = json_get(body, "max_tokens")) ? atoi(v) : 0;
         if ((v = json_get(body, "max_completion_tokens"))) max_tokens = atoi(v);
         if (max_tokens <= 0) max_tokens = 4096;   // "max_tokens": null, 0 or missing: a full answer, not nothing
-        float temp = (v = json_get(body, "temperature")) ? atof(v) : 0.7f;
-        float top_p = (v = json_get(body, "top_p")) ? atof(v) : 0.9f;
+        // null means the default, not 0 (greedy)
+        float temp = (v = json_get(body, "temperature")) && *skip_ws(v) != 'n' ? atof(v) : 0.7f;
+        float top_p = (v = json_get(body, "top_p")) && *skip_ws(v) != 'n' ? atof(v) : 0.9f;
         g_top_k = (v = json_get(body, "top_k")) && atoi(v) > 0 ? atoi(v) : 20;
         g_min_p = (v = json_get(body, "min_p")) ? atof(v) : 0;
         int stream = (v = json_get(body, "stream")) && !strncmp(skip_ws(v), "true", 4);
         const char *tools = json_get(body, "tools");
         if (tools && *skip_ws(tools) != '[') tools = NULL;
+        if ((v = json_get(body, "tool_choice")) && !strncmp(skip_ws(v), "\"none\"", 6)) tools = NULL;   // no calls wanted
         // thinking (Qwen3.5/3.6): "chat_template_kwargs": {"enable_thinking": true}, or top-level
         // "enable_thinking"; default from --think
         int think = e->think_default;
@@ -2513,7 +2552,8 @@ static void handle(engine *e, int fd) {
                      : e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcalls, nm, tools, think)
                      : e->q35 ? chat_q35(roles, contents, tcalls, nm, tools, think)
                      : chat_qwen(roles, contents, tcalls, nm, tools);
-        req_ctx rc = {fd, stream, calloc(1, 1), 0, 1, 0, (long)time(NULL), tools != NULL && !e->ink, 0, 0};
+        static long id_seq;   // ids unique within a second too (tool_call ids must not repeat)
+        req_ctx rc = {fd, stream, calloc(1, 1), 0, 1, 0, (long)time(NULL) * 1000 + id_seq++ % 1000, tools != NULL && !e->ink, 0, 0};
         rc.e = e;
         if ((v = json_get(body, "quarry_job"))) { char *j = json_str(skip_ws(v), NULL); if (j) { snprintf(rc.job, sizeof rc.job, "%s", j); free(j); } }
         for (char *c = rc.job; *c; c++) if (!isalnum((unsigned char)*c)) *c = '_';

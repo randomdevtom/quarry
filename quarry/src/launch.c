@@ -1374,8 +1374,8 @@ static char *chat_once(int port, const char *body, int show_think) {
         if (p[1].revents & POLLIN) {
             int k = read_key();
             if (k == K_ESC || k == 3) {
-                char cb[256];
-                http_get(port, "/v1/cancel", cb, sizeof cb, 1000);
+                // closing the connection stops this reply (a cancel without an id would also stop
+                // another client's request)
                 printf(D_ " [stopped]" N_);
                 break;
             }

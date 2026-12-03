@@ -141,7 +141,10 @@ static const uint8_t *read_direct(struct expert_store *s, uint8_t *dst, uint64_t
     while (done < need_end) {
         ssize_t r = pread(s->fd_direct, dst + done, n - done, a0 + done);
         if (r < 0 && errno == EINTR) continue;
-        if (r == 0 && a0 + done >= s->file_size) break;  // aligned window ran past EOF
+        if (r == 0 && a0 + done >= s->file_size) {   // aligned window ran past EOF
+            if (done < need_end) { fprintf(stderr, "quarry: expert read past the end of the model file (truncated?)\n"); exit(1); }
+            break;
+        }
         if (r <= 0) {
             // file tail may not be a multiple of ALIGN: finish with buffered read
             ssize_t r2 = pread(s->fd, dst + done, n - done, a0 + done);
@@ -186,7 +189,7 @@ static int aio_read_fd(struct expert_store *s, int fd, uint64_t fsize, aio_conte
         for (long got = 0; sub > 0 && got < sub;) {
             long r = syscall(SYS_io_getevents, ctx, sub - got, sub - got, dump, NULL);
             if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
+            if (r <= 0) { perror("io_getevents"); exit(1); }   // reads may still be writing into dst
             got += r;
         }
         return -1;
@@ -542,7 +545,13 @@ void experts_begin_layer(struct expert_store *s, int l, const int *sel, int k) {
         int i = s->map[key];
         if (i >= 0 && s->slots[i].state == S_READY) s->hits++; else s->misses++;
         i = request(s, key, 1);
-        if (i >= 0) s->slots[i].pins++;
+        // no free slot (all pinned or loading): wait for one, so every selected expert is pinned
+        // here and experts_release always takes off a pin this call put on
+        while (i < 0) {
+            pthread_cond_wait(&s->cv_done, &s->mu);
+            i = request(s, key, 1);
+        }
+        s->slots[i].pins++;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -610,7 +619,7 @@ void experts_get(struct expert_store *s, int l, int e, const uint8_t **gate, con
 void experts_release(struct expert_store *s, int l, int e) {
     pthread_mutex_lock(&s->mu);
     int i = s->map[l * s->n_expert + e];
-    if (i >= 0 && s->slots[i].pins > 0) s->slots[i].pins--;
+    if (i >= 0 && s->slots[i].pins > 0 && !--s->slots[i].pins) pthread_cond_broadcast(&s->cv_done);   // a slot to evict again
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -651,8 +660,9 @@ int experts_stream(struct expert_store *s, int l, int e) {
         slot_t *x = &s->slots[i];
         if (x->cls != cls || x->pins || x->state == S_LOADING) continue;
         if (x->key < 0) {
+            const int had = s->map[l * s->n_expert + e] >= 0;
             int h = request(s, l * s->n_expert + e, 0);
-            s->prefetch_issued--;   // not a prefetch
+            if (!had) s->prefetch_issued--;   // not a prefetch
             s->slots[h].prefetched = 0;
             s->slots[h].urgent = 1;
             s->slots[h].pins++;
@@ -691,7 +701,7 @@ void experts_stream_get(struct expert_store *s, int h, const uint8_t **gate, con
 void experts_stream_done(struct expert_store *s, int h) {
     pthread_mutex_lock(&s->mu);
     if (h < s->n_slots) {   // went into the cache
-        if (s->slots[h].pins > 0) s->slots[h].pins--;
+        if (s->slots[h].pins > 0 && !--s->slots[h].pins) pthread_cond_broadcast(&s->cv_done);
         pthread_mutex_unlock(&s->mu);
         return;
     }

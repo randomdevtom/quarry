@@ -543,6 +543,7 @@ void dequant_row_q4_1(const block_q4_1 *x, float *y, int64_t n) {
 int dequant_row(int type, const void *x, float *y, int64_t n) {
     switch (type) {
     case 0: memcpy(y, x, n * 4); return 0;
+    case 1: for (int64_t i = 0; i < n; i++) y[i] = fp16_to_fp32(((const uint16_t *)x)[i]); return 0;   // F16
     case 2: dequant_row_q4_0(x, y, n); return 0;
     case 3: dequant_row_q4_1(x, y, n); return 0;
     case 6: dequant_row_q5_0(x, y, n); return 0;
