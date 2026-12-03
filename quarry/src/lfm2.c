@@ -441,10 +441,23 @@ enum { TMAX = 256 };
 // prefill: T >= this many tokens per weight use the batched int8 matmul (rows requantized
 // once per batch, VNNI over many tokens); fewer use the per-token decode kernels
 static int mm_batched(int T) { static int th = -1; if (th < 0) th = getenv("QUARRY_MM_T") ? atoi(getenv("QUARRY_MM_T")) : 8; return T >= th; }
+// two matrices of the same type and width on the same inputs (an expert's gate and up): the
+// inputs are quantized once. W2 NULL: one matrix.
+static void mmf2(const qmat *W, const uint8_t *base, const qmat *W2, const uint8_t *base2, const float *X, int ldx, int T,
+                 float *Y, float *Y2, int ldy);
 static void mmf(const qmat *W, const uint8_t *base, const float *X, int ldx, int T, float *Y, int ldy) {
+    mmf2(W, base, NULL, NULL, X, ldx, T, Y, NULL, ldy);
+}
+static void mmf2(const qmat *W, const uint8_t *base, const qmat *W2, const uint8_t *base2, const float *X, int ldx, int T,
+                 float *Y, float *Y2, int ldy) {
     static int mode = -1;   // 0: exact integer kernels, 1: float rows, 2: int8-requantized rows
     if (mode < 0) mode = getenv("QUARRY_PF_S8") ? 2 : getenv("QUARRY_PF_F32") ? 1 : 0;
     const int cols = W->cols;
+    if (W2 && (W2->type != W->type || W2->cols != cols)) {   // not shareable: one at a time
+        mmf2(W, base, NULL, NULL, X, ldx, T, Y, NULL, ldy);
+        mmf2(W2, base2, NULL, NULL, X, ldx, T, Y2, NULL, ldy);
+        return;
+    }
     if (mode == 0 && kq_supported(W->type) && cols % QK_K == 0 && T <= TMAX) {
         static block_q8_K *qn, *qp;
         static float *xs;
@@ -467,10 +480,12 @@ static void mmf(const qmat *W, const uint8_t *base, const float *X, int ldx, int
         const float *xsp[TMAX];
         for (int t = 0; t < T; t++) { xp[t] = (kr ? qp : qn) + (size_t)t * nb; xsp[t] = xs + (size_t)t * nb * 16; }
         kq_matmul(W->type, base, W->row_bytes, W->rows, cols, T, xp, xsp, Y, ldy);
+        if (W2) kq_matmul(W2->type, base2, W2->row_bytes, W2->rows, cols, T, xp, xsp, Y2, ldy);
         return;
     }
     if (mode == 2) q35_mm_any(W->type, base, W->row_bytes, W->rows, cols, X, ldx, T, Y, ldy);
     else q35_mm_f32(W->type, base, W->row_bytes, W->rows, cols, X, ldx, T, Y, ldy);
+    if (W2) mmf2(W2, base2, NULL, NULL, X, ldx, T, Y2, NULL, ldy);
 }
 
 typedef struct {
@@ -595,6 +610,74 @@ static void attention(lfm_model *m, const lfm_layer *L, int ai, scratch *s, int 
     const double t0 = lnow();
     const float scale = 1.0f / sqrtf((float)HD);
     float *att = s->att;                       // [T][qd]
+    if (T > 1 && HD <= 128 && HD % 16 == 0 && gqa <= 64) {
+        // Blocked prompt attention: a task is one KV head and QB consecutive tokens, i.e.
+        // QB * gqa query rows sharing every key. Keys come in tiles of KB, converted from fp16
+        // once per tile and transposed (scores for 16 keys per FMA chain), values once per tile;
+        // an online softmax keeps a running max and sum per row.
+        enum { KB = 32, MR = 64 };
+        const int QB = MR / gqa > 0 ? MR / gqa : 1, nqb = (T + QB - 1) / QB, nv = HD / 16;
+        #pragma omp parallel
+        {
+            float Kt[128 * KB] __attribute__((aligned(64)));   // [HD][KB]
+            float Vb[KB * 128] __attribute__((aligned(64)));   // [KB][HD]
+            float O[MR * 128] __attribute__((aligned(64))), mx[MR], sm[MR], sc[KB] __attribute__((aligned(64)));
+            #pragma omp for schedule(dynamic, 1)
+            for (int task = 0; task < NKV * nqb; task++) {
+                const int g = task % NKV, qb = nqb - 1 - task / NKV;   // longest rows first
+                const int t0q = qb * QB, t1q = t0q + QB < T ? t0q + QB : T, nr = (t1q - t0q) * gqa;
+                for (int i = 0; i < nr; i++) { mx[i] = -INFINITY; sm[i] = 0; }
+                memset(O, 0, sizeof(float) * nr * HD);
+                const int pl = pos0 + t1q - 1;   // last query position
+                for (int rb = 0; rb <= pl; rb += KB) {
+                    const int nk = pl + 1 - rb < KB ? pl + 1 - rb : KB;
+                    for (int j = 0; j < nk; j++) {
+                        const uint16_t *k = kc + (size_t)(rb + j) * kvd + g * HD, *v = vc + (size_t)(rb + j) * kvd + g * HD;
+                        float kf[128] __attribute__((aligned(64)));
+                        for (int i = 0; i < HD; i += 16) { _mm512_store_ps(kf + i, f16x16(k + i)); _mm512_store_ps(Vb + j * HD + i, f16x16(v + i)); }
+                        for (int d = 0; d < HD; d++) Kt[d * KB + j] = kf[d];
+                    }
+                    for (int j = nk; j < KB; j++) for (int d = 0; d < HD; d++) Kt[d * KB + j] = 0;
+                    for (int i = 0; i < nr; i++) {
+                        const int t = t0q + i / gqa, h = g * gqa + i % gqa, pos = pos0 + t;
+                        if (rb > pos) continue;   // the whole tile is in this row's future
+                        const float *Q = P + (size_t)t * W + h * HD;
+                        __m512 s0 = _mm512_setzero_ps(), s1 = s0;
+                        for (int d = 0; d < HD; d++) {
+                            const __m512 qd_ = _mm512_set1_ps(Q[d]);
+                            s0 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB), s0);
+                            s1 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB + 16), s1);
+                        }
+                        _mm512_store_ps(sc, _mm512_mul_ps(s0, _mm512_set1_ps(scale)));
+                        _mm512_store_ps(sc + 16, _mm512_mul_ps(s1, _mm512_set1_ps(scale)));
+                        const int lim = pos - rb + 1 < nk ? pos - rb + 1 : nk;   // keys up to this position
+                        float m = mx[i];
+                        for (int j = 0; j < lim; j++) if (sc[j] > m) m = sc[j];
+                        const float cf = expf(mx[i] - m);   // rescale what was accumulated so far
+                        float *o = O + (size_t)i * HD;
+                        __m512 acc[8];
+                        for (int q = 0; q < nv; q++) acc[q] = _mm512_mul_ps(_mm512_load_ps(o + 16 * q), _mm512_set1_ps(cf));
+                        float ps = 0;
+                        for (int j = 0; j < lim; j++) {
+                            const float pj = expf(sc[j] - m);
+                            ps += pj;
+                            const __m512 a = _mm512_set1_ps(pj);
+                            for (int q = 0; q < nv; q++) acc[q] = _mm512_fmadd_ps(a, _mm512_load_ps(Vb + j * HD + 16 * q), acc[q]);
+                        }
+                        for (int q = 0; q < nv; q++) _mm512_store_ps(o + 16 * q, acc[q]);
+                        sm[i] = sm[i] * cf + ps;
+                        mx[i] = m;
+                    }
+                }
+                for (int i = 0; i < nr; i++) {
+                    const int t = t0q + i / gqa, h = g * gqa + i % gqa;
+                    const __m512 f = _mm512_set1_ps(1.0f / sm[i]);
+                    float *ot = att + (size_t)t * qd + h * HD;
+                    for (int q = 0; q < nv; q++) _mm512_storeu_ps(ot + 16 * q, _mm512_mul_ps(_mm512_load_ps(O + (size_t)i * HD + 16 * q), f));
+                }
+            }
+        }
+    } else
     #pragma omp parallel for schedule(dynamic, 1)
     for (int th = 0; th < T * NH; th++) {
         const int t = th / NH, h = th % NH, kvh = h / gqa, S = pos0 + t + 1;
@@ -646,8 +729,7 @@ static void swiglu(lfm_model *m, const qmat *Wg, const qmat *Wu, const qmat *Wd,
     const int D = c->n_embd, F = Wg->rows;
     qin *q[TMAX];
     if (mm_batched(T)) {
-        mmf(Wg, Wg->data, s->xn, D, T, s->big, F);
-        mmf(Wu, Wu->data, s->xn, D, T, s->big2, F);
+        mmf2(Wg, Wg->data, Wu, Wu->data, s->xn, D, T, s->big, s->big2, F);
         for (int t = 0; t < T; t++) silu_mul(s->big + (size_t)t * F, s->big2 + (size_t)t * F, F);
         mmf(Wd, Wd->data, s->big, F, T, out, D);
         return;
@@ -711,8 +793,7 @@ static void run_experts(lfm_model *m, const lfm_layer *L, scratch *s, int T, qin
         big_e[b] = mm_batched(n);
         if (big_e[b]) {   // many tokens: gather their inputs, batched matmul
             for (int i = 0; i < n; i++) memcpy(s->gx + (size_t)i * D, s->xn + (size_t)tk[b][i] * D, D * 4);
-            mmf(&L->gate_exps, gw[b], s->gx, D, n, s->eg + (size_t)off[b] * F, F);
-            mmf(&L->up_exps, uw[b], s->gx, D, n, s->eh + (size_t)off[b] * F, F);
+            mmf2(&L->gate_exps, gw[b], &L->up_exps, uw[b], s->gx, D, n, s->eg + (size_t)off[b] * F, s->eh + (size_t)off[b] * F, F);
             continue;
         }
         for (int i = 0; i < n; i++) qi[b][i] = qx[tk[b][i]];
@@ -741,6 +822,7 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
     const lfm_layer *L = &m->layers[l];
     const int D = c->n_embd, K = c->n_used, E = c->n_expert;
     double t0 = lnow();
+    #pragma omp parallel for schedule(static) if (T > 1)
     for (int t = 0; t < T; t++) route(c, L, s->xn + (size_t)t * D, K, s->sel + t * 16, s->w + t * 16);
     if (m->prefetch_on && T == 1 && l > c->n_dense) {
         for (int j = 0; j < K; j++)
@@ -832,6 +914,7 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
     }
     }
     // weighted sum in routing order (same result whatever order the experts arrived in)
+    #pragma omp parallel for schedule(static) if (T > 1)
     for (int t = 0; t < T; t++) {
         float *o = out + (size_t)t * D;
         memset(o, 0, D * 4);
@@ -842,6 +925,7 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
     }
     if (L->sh_gate.rows) {   // shared expert (MiniCPM5): every token, added to the routed sum
         swiglu(m, &L->sh_gate, &L->sh_up, &L->sh_down, s, T, s->o2);
+        #pragma omp parallel for schedule(static) if (T > 1)
         for (size_t i = 0; i < (size_t)T * D; i++) out[i] += s->o2[i];
     }
     lfm_prof[4] += lnow() - t0;
@@ -907,12 +991,18 @@ static void forward_batch(lfm_model *m, const int *tokens, int T, int pos0, int 
         const lfm_layer *L = &m->layers[l];
         quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
         if (T > 1 && quarry_poll) quarry_poll();
+        #pragma omp parallel for schedule(static) if (T > 1)
         for (int t = 0; t < T; t++) rmsnorm(s->xn + (size_t)t * D, s->x + (size_t)t * D, L->attn_norm, D, c->eps);
         double t0 = lnow();
         if (L->is_attn) { attention(m, L, m->attn_idx[l], s, T, pos0, s->o); lfm_prof[1] += lnow() - t0; }
         else { shortconv(m, L, m->conv_idx[l], s, T, s->o); lfm_prof[0] += lnow() - t0; }
-        for (size_t i = 0; i < (size_t)T * D; i++) s->x[i] += s->o[i];
-        for (int t = 0; t < T; t++) rmsnorm(s->xn + (size_t)t * D, s->x + (size_t)t * D, L->ffn_norm, D, c->eps);
+        #pragma omp parallel for schedule(static) if (T > 1)
+        for (int t = 0; t < T; t++) {   // residual, then the FFN norm
+            float *x = s->x + (size_t)t * D;
+            const float *o = s->o + (size_t)t * D;
+            for (int i = 0; i < D; i++) x[i] += o[i];
+            rmsnorm(s->xn + (size_t)t * D, x, L->ffn_norm, D, c->eps);
+        }
         if (want_logits && dbg_prefix()) {
             char path[512];
             snprintf(path, sizeof path, "%s.norm-%d.f32", dbg_prefix(), l);
