@@ -10,6 +10,18 @@ service runs). Nothing deployed; quarry.service was never stopped.
   (prompt expert sums in double, decode sums in fixed routing order). tests/test_q35_spec.c checks it.
 - Not measured: real tok/s with the 5.8GB cache. Needs the service stopped (see below).
 
+## Later in the night
+- Q4_KR for the Qwen/Mellum path: down experts (repacked as they load) and dense Q4_K in RAM
+  (attn qkv/output, shared down: ~345MB/token). Kernel: 1.11x single, 1.21x for the 2-token verify.
+  The repack itself was scalar (0.85 ms per expert, run on every SSD read); now vectorized, 0.057 ms,
+  same bytes. That scalar cost is probably why Laguna measured KR experts slower.
+- Prompt matmul for Q4_KR up to 48 tokens per expert uses the exact integer kernel (decode's numbers):
+  real weights rel. error 1.98e-2 vs 2.15e-2, faster at small token counts.
+- test_q35_spec still IDENTICAL. Greedy text vs QUARRY_NO_KR=1: same up to a near-tie.
+- Cache policy study (QUARRY_ROUTE_TRACE + research/cache_sim35.py): LRU 86.2% hits at the 5.8GB size,
+  ARC 86.1%, LFU 74.9%, oracle 93.8%. LRU stays.
+- Server: CORS check also covers cancel/job answered mid-generation. Launcher port-change fix.
+
 ## Tried and rejected
 - Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
   format change. Prototype: scratchpad only.
