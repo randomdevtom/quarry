@@ -1,0 +1,42 @@
+# Night of 2026-12-02: Quarry + openLLinuxM
+
+Branch `night` (worktree ~/moe-engine-dev), 18 commits on top of 99ca769 (the `lfm2moe` checkout the
+service runs). Nothing deployed; quarry.service was never stopped.
+
+## Measured (side instance, 3GB cap, small cache, so speed numbers are relative only)
+- Draft acceptance 64% -> 90% (draft layer now sees KV for every position, not only its own drafts).
+  Spec steps 67 vs 31 on the same reply; expert prediction 72% -> 77%; SSD read 78GB -> 67GB.
+- Greedy output is now bit-identical: spec vs no-spec, draft fill on vs off, and run to run
+  (prompt expert sums in double, decode sums in fixed routing order). tests/test_q35_spec.c checks it.
+- Not measured: real tok/s with the 5.8GB cache. Needs the service stopped (see below).
+
+## Tried and rejected
+- Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
+  format change. Prototype: scratchpad only.
+- Short prompts token by token (QUARRY_PF_MIN_TOKENS=24, commit f19c74d): with a 0.8GB cache it was
+  slower (7.5s vs 5.6s for a ~20-token prompt). The reason for it (singles hit the big cache) only holds
+  with the real cache, so the A/B decides; set QUARRY_PF_MIN_TOKENS=0 to turn it off.
+
+## Fixed (main ones)
+- Security: any website could prompt the local server and read the last chat reply (CORS `*`), also
+  through the requests answered mid-generation. Now browsers only from localhost or the page's own host;
+  QUARRY_CORS=* restores the old way. Non-browser clients unaffected.
+- Tool calls: `</parameter>` inside a value, calls cut by the length limit, text lost when no call parsed.
+- Several leading system messages were dropped after the first.
+- Expert cache: failed request() and partial io_submit could hang; GGUF reader bounds checks.
+- Image prompts could reuse snapshots of other tokens.
+- top_k / min_p sampling; max_tokens null; socket timeouts; prompt cache saved after the reply is sent.
+- Launcher: 15-minute spinner on a dead server; port change skipped the restart; `quarry rm` prefix match.
+- Chat page: real error messages, keyboard use, labels, phone keyboard height, fewer redraws.
+- Installer: build log on failure.
+- openLLinuxM (committed + installed): compaction keeps the prefix cache, cancelled tool calls get a
+  result, read_file windows, forgiving edit_file, approval for writes outside the project, log rotation.
+
+## Morning steps
+1. When nothing is using Quarry: `~/moe-engine-dev/research/ab_bench.sh /home/tom/moe-engine/quarry/build/quarry ~/moe-engine-dev/quarry/build/quarry`
+   (stops the service, runs both builds on the same prompt, restarts it).
+2. If NEW is not slower: `cd ~/moe-engine && git merge night && cd quarry && make -j2`, then restart the service.
+
+## Next candidates (not done)
+- Output head (~15-19ms/token of Q6_K reads), fewer OMP regions per layer, exact kq_matmul in qwen35
+  prefill, QUARRY_PF_INFLIGHT=1: all need the real-cache benchmark to judge.
