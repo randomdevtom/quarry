@@ -809,6 +809,14 @@ static void pf_batch(qmodel *m, const int *tokens, int T, int pos0) {
         }
         for (int i = 0; i < nm; i++) {
             TOPUP();
+            if (i >= issued) {   // no staging slot free (none configured, or all in use): through the cache
+                experts_begin_layer(m->experts, l, &miss[i], 1);
+                experts_wait_any(m->experts, l, &miss[i], 1);
+                experts_get(m->experts, l, miss[i], &gw, &uw, &dw);
+                pf_expert(m, b, L, miss[i], gw, uw, dw);
+                experts_release(m->experts, l, miss[i]);
+                continue;
+            }
             experts_stream_get(m->experts, hq[i], &gw, &uw, &dw);
             pf_expert(m, b, L, miss[i], gw, uw, dw);
             experts_stream_done(m->experts, hq[i]);
