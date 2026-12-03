@@ -77,6 +77,14 @@ HELP
 
 [ "${EUID:-$(id -u)}" -ne 0 ] || die "run the installer as your own user, not as root or with sudo (it installs into your home folder)"
 
+# ---------- one install or update at a time (the hourly update timer vs. a manual run) ----------
+if [ -z "${QUARRY_INSTALL_LOCKED:-}" ] && command -v flock >/dev/null; then
+  mkdir -p "$APP_HOME"
+  exec 9>"$APP_HOME/.lock"
+  flock -n 9 || { printf 'Another Quarry install or update is running; try again when it is done.\n' >&2; exit 0; }
+  export QUARRY_INSTALL_LOCKED=1   # kept by the exec'd snapshot installer below (it holds fd 9)
+fi
+
 # ---------- find the source tree (clone it when run through curl | bash) ----------
 SRC="${BASH_SOURCE[0]:-}"
 ROOT=""

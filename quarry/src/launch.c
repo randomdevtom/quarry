@@ -1190,6 +1190,8 @@ static int server_ctl(const char *what) {
         int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644), nul = open("/dev/null", O_RDONLY);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
         if (nul >= 0) dup2(nul, 0);
+        // nothing else of the caller's (e.g. the installer's lock on fd 9) lives on in the server
+        for (int k = 3; k < 1024; k++) close(k);
         // every KEY=VALUE of quarry.env, as systemd's EnvironmentFile= would (PREFIX_DIR,
         // MODEL_DIRS, tuning flags ...), not only a few
         const char *keys[] = {"QUARRY_CACHE_GB", "QUARRY_MMPROJ", "QUARRY_GPU_GB", NULL};
