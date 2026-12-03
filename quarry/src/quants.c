@@ -877,8 +877,38 @@ void vec_dot2_q5_K_q8_K(int n, const block_q5_K *x, const block_q8_K *y0, const 
 
 // ---------- Q4_K repacked (see quants.h) ----------
 
+#ifdef __AVX512VBMI__
+// byte i of output half h: low nibble = value 32s + 16h + r, high = 32s + 16h + 8 + r (s = i/8,
+// r = i%8). Value 32s + w is the low nibble of qs[32(s/2) + w] for even s, the high one for odd s.
+static uint8_t T_KR_IDX[2][2][64] __attribute__((aligned(64)));   // [h][high nibble][i]
+__attribute__((constructor)) static void kr_repack_init(void) {
+    for (int h = 0; h < 2; h++)
+        for (int hi = 0; hi < 2; hi++)
+            for (int i = 0; i < 64; i++) T_KR_IDX[h][hi][i] = (uint8_t)(32 * (i / 16) + 16 * h + 8 * hi + i % 8);
+}
+#endif
 void q4k_repack_kr(void *blocks, uint64_t n_blocks) {
     block_q4_K *x = blocks;
+#ifdef __AVX512VBMI__
+    // ~15x faster than the scalar loop below (0.06 vs 0.85 ms per 0.6MB expert): it runs on every
+    // expert read from the SSD
+    const __m512i m4 = _mm512_set1_epi8(15);
+    const __mmask64 odd = 0xFF00FF00FF00FF00ull;   // bytes whose s = i/8 is odd
+    const __m512i i00 = _mm512_load_si512(T_KR_IDX[0][0]), i01 = _mm512_load_si512(T_KR_IDX[0][1]);
+    const __m512i i10 = _mm512_load_si512(T_KR_IDX[1][0]), i11 = _mm512_load_si512(T_KR_IDX[1][1]);
+    for (uint64_t b = 0; b < n_blocks; b++) {
+        const __m512i q0 = _mm512_loadu_si512((const void *)x[b].qs), q1 = _mm512_loadu_si512((const void *)(x[b].qs + 64));
+        const __m512i L0 = _mm512_and_si512(q0, m4), L1 = _mm512_and_si512(q1, m4);
+        const __m512i H0 = _mm512_and_si512(_mm512_srli_epi16(q0, 4), m4), H1 = _mm512_and_si512(_mm512_srli_epi16(q1, 4), m4);
+#define PICK(ix) _mm512_mask_blend_epi8(odd, _mm512_permutex2var_epi8(L0, ix, L1), _mm512_permutex2var_epi8(H0, ix, H1))
+        const __m512i o0 = _mm512_or_si512(PICK(i00), _mm512_slli_epi16(PICK(i01), 4));
+        const __m512i o1 = _mm512_or_si512(PICK(i10), _mm512_slli_epi16(PICK(i11), 4));
+#undef PICK
+        _mm512_storeu_si512((void *)x[b].qs, o0);
+        _mm512_storeu_si512((void *)(x[b].qs + 64), o1);
+    }
+    return;
+#endif
     for (uint64_t b = 0; b < n_blocks; b++) {
         const uint8_t *qs = x[b].qs;
         uint8_t nib[256], nq[128];
@@ -970,18 +1000,50 @@ void vec_dot2_q4_KR_q8_KR(int n, const block_q4_K *x, const block_q8_K *y0, cons
     *r1 = _mm512_reduce_add_ps(f1) - _mm_cvtss_f32(_mm_add_ss(m1, _mm_shuffle_ps(m1, m1, 1)));
 }
 
+#ifdef __AVX512VBMI__
+// inverse of the repack: original byte o (j = o/32, w = o%32, h = w/16, hi = (w/8)&1, r = w%8)
+// takes its low nibble from KR byte 64h + 16j + r and its high one from 64h + 16j + 8 + r,
+// nibble hi of each
+static uint8_t T_KR_INV[2][2][64] __attribute__((aligned(64)));   // [output half][high nibble][i]
+__attribute__((constructor)) static void kr_inv_init(void) {
+    for (int half = 0; half < 2; half++)
+        for (int hn = 0; hn < 2; hn++)
+            for (int i = 0; i < 64; i++) {
+                const int o = 64 * half + i, jj = o / 32, w = o % 32;
+                T_KR_INV[half][hn][i] = (uint8_t)(64 * (w / 16) + 16 * jj + 8 * hn + w % 8);
+            }
+}
+#endif
+static void q4kr_unpack_block(const block_q4_K *x, block_q4_K *t) {
+    *t = *x;
+#ifdef __AVX512VBMI__
+    const __m512i m4 = _mm512_set1_epi8(15);
+    const __mmask64 hi = 0xFF00FF00FF00FF00ull;   // w/8 odd
+    const __m512i q0 = _mm512_loadu_si512((const void *)x->qs), q1 = _mm512_loadu_si512((const void *)(x->qs + 64));
+    const __m512i L0 = _mm512_and_si512(q0, m4), L1 = _mm512_and_si512(q1, m4);
+    const __m512i H0 = _mm512_and_si512(_mm512_srli_epi16(q0, 4), m4), H1 = _mm512_and_si512(_mm512_srli_epi16(q1, 4), m4);
+    for (int half = 0; half < 2; half++) {
+        const __m512i il = _mm512_load_si512(T_KR_INV[half][0]), ih = _mm512_load_si512(T_KR_INV[half][1]);
+        const __m512i lo = _mm512_mask_blend_epi8(hi, _mm512_permutex2var_epi8(L0, il, L1), _mm512_permutex2var_epi8(H0, il, H1));
+        const __m512i hv = _mm512_mask_blend_epi8(hi, _mm512_permutex2var_epi8(L0, ih, L1), _mm512_permutex2var_epi8(H0, ih, H1));
+        _mm512_storeu_si512((void *)(t->qs + 64 * half), _mm512_or_si512(lo, _mm512_slli_epi16(hv, 4)));
+    }
+#else
+    uint8_t nib[256];
+    for (int v = 0; v < 256; v++) {
+        const int s = v / 32, w = v % 32, h = w / 16, rem = w % 16;
+        const uint8_t byte = x->qs[64 * h + 8 * s + (rem & 7)];
+        nib[v] = rem < 8 ? byte & 15 : byte >> 4;
+    }
+    for (int j = 0; j < 4; j++)
+        for (int l = 0; l < 32; l++) t->qs[32 * j + l] = (uint8_t)(nib[64 * j + l] | nib[64 * j + 32 + l] << 4);
+#endif
+}
 void dequant_row_q4_KR(const void *xv, float *y, int64_t n) {
     const block_q4_K *x = xv;
     for (int64_t b = 0; b < n / QK_K; b++) {
-        block_q4_K t = x[b];
-        uint8_t nib[256];
-        for (int v = 0; v < 256; v++) {
-            const int s = v / 32, w = v % 32, h = w / 16, rem = w % 16;
-            const uint8_t byte = x[b].qs[64 * h + 8 * s + (rem & 7)];
-            nib[v] = rem < 8 ? byte & 15 : byte >> 4;
-        }
-        for (int j = 0; j < 4; j++)
-            for (int l = 0; l < 32; l++) t.qs[32 * j + l] = (uint8_t)(nib[64 * j + l] | nib[64 * j + 32 + l] << 4);
+        block_q4_K t;
+        q4kr_unpack_block(&x[b], &t);
         dequant_row_q4_K(&t, y + b * QK_K, QK_K);
     }
 }

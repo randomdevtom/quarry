@@ -102,7 +102,16 @@ static float *f32(qg_file *g, const char *name) {
 static qmat mat(qg_file *g, const char *name, int in_ram, int n_split) {
     const qg_tensor *t = find(g, name, 1);
     qmat q = {t->type, (int)(t->ne[1] * t->ne[2] / n_split), (int)t->ne[0], qg_row_bytes(t->type, t->ne[0]), NULL, t->offset};
-    if (in_ram) { q.data = xalloc(t->nbytes); read_at(g, q.data, t->nbytes, t->offset); }
+    if (in_ram) {
+        q.data = xalloc(t->nbytes);
+        read_at(g, q.data, t->nbytes, t->offset);
+        // Q4_K in RAM (attention qkv/output, shared-expert down: ~345MB read per token on the
+        // served model) repacked once to Q4_KR: ~11% faster dots. QUARRY_NO_KR=1 keeps Q4_K.
+        if (q.type == GT_Q4_K && q.cols % QK_K == 0 && q.cols <= 16 * QK_K && !getenv("QUARRY_NO_KR")) {
+            q4k_repack_kr(q.data, t->nbytes / sizeof(block_q4_K));
+            q.type = GT_Q4_KR;
+        }
+    }
     return q;
 }
 
@@ -2073,8 +2082,37 @@ static inline void dot2x4_s8(int n, const q3k_s8 *w0, const q3k_s8 *w1, const ui
     }
 }
 
+// Q4_KR with few tokens: exact integer dot (the decode kernels' numbers, ~30% less error than
+// the int8 requant below, and faster up to ~40 tokens; slower past ~64). Experts in a prompt see
+// about prompt/32 tokens each, so most take this path.
+static void mm_kq(int type, const uint8_t *base, uint64_t rb, int rows, int cols,
+                  const float *X, int ldx, int T, float *Y, int ldy) {
+    static block_q8_K *qn, *qp; static float *xs; static size_t cap;
+    const int nb = cols / QK_K;
+    if ((size_t)T * nb > cap) {
+        free(qn); free(qp); free(xs);
+        cap = (size_t)T * nb;
+        qn = malloc(cap * sizeof(block_q8_K)); qp = malloc(cap * sizeof(block_q8_K)); xs = malloc(cap * 16 * 4);
+    }
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) {
+        quantize_row_q8_K(X + (size_t)t * ldx, qn + (size_t)t * nb, cols);
+        q8k_permute_kr(qn + (size_t)t * nb, qp + (size_t)t * nb, cols);
+        kq_xs(qn + (size_t)t * nb, cols, xs + (size_t)t * nb * 16);
+    }
+    const block_q8_K *xp[64];
+    const float *xsp[64];
+    for (int t = 0; t < T; t++) { xp[t] = qp + (size_t)t * nb; xsp[t] = xs + (size_t)t * nb * 16; }
+    kq_matmul(type, base, rb, rows, cols, T, xp, xsp, Y, ldy);
+}
+#define KQ_MAX_T 48
+
 static void mm_any(int type, const uint8_t *base, uint64_t rb, int rows, int cols,
                    const float *X, int ldx, int T, float *Y, int ldy) {
+    if (type == GT_Q4_KR && T <= KQ_MAX_T && cols % QK_K == 0 && !getenv("QUARRY_PF_F32")) {
+        mm_kq(type, base, rb, rows, cols, X, ldx, T, Y, ldy);
+        return;
+    }
     const int k = type == GT_Q3_K || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K ||
                   type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q8_0 || type == GT_Q4_KR;
     if (k && cols % QK_K == 0 && !getenv("QUARRY_PF_F32")) mm_q3k_s8(type, base, rb, rows, cols, X, ldx, T, Y, ldy);
