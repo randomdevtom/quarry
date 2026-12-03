@@ -1715,6 +1715,14 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
         int pf[16], n2 = 0;
         for (int j = 0; j < npu; j++) if (gpu_slot(m->gpu, l + 1, pu[j]) < 0) pf[n2++] = pu[j];
         experts_prefetch(m->experts, l + 1, pf, n2);
+        // QUARRY_PF_AHEAD2 (see moe()): the first token's likeliest experts two layers ahead
+        static int ahead2 = -1;
+        if (ahead2 < 0) { ahead2 = getenv("QUARRY_PF_AHEAD2") ? atoi(getenv("QUARRY_PF_AHEAD2")) : 0; if (ahead2 > 16) ahead2 = 16; }
+        if (ahead2 > 0 && !m->gpu && l + 2 < c->n_layer) {
+            int g2[16]; float w2[16];
+            route(&m->layers[l + 2], g0, c, ahead2, g2, w2);
+            experts_prefetch(m->experts, l + 2, g2, ahead2);
+        }
     }
     q35_prof[2] += qnow() - t0;
 
