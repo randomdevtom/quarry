@@ -2521,11 +2521,21 @@ static void handle(engine *e, int fd) {
             const char *cl = hdr_find(buf, he + 2, "content-length");
             clen = cl ? atol(cl) : 0;
             if (clen < 0 || clen > (256L << 20)) { free(buf); return; }   // no request is that big
+            const char *te = hdr_find(buf, he + 2, "transfer-encoding");
+            if (te && !strncasecmp(te, "chunked", 7)) {   // not supported: say so instead of answering an empty prompt
+                const char *m = "HTTP/1.1 411 Length Required\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 63\r\n\r\n"
+                                "{\"error\":{\"message\":\"send a Content-Length (no chunked body)\"}}";
+                send_all(fd, m, strlen(m));
+                free(buf); return;
+            }
             size_t need = (he + 4 - buf) + clen;
+            // curl sends "Expect: 100-continue" for bodies over 1KB and waits a second for this
+            const char *ex = hdr_find(buf, he + 2, "expect");
+            if (ex && !strncasecmp(ex, "100-continue", 12) && len < need) send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
             while (len < need) {
                 if (len + 1 >= cap) { size_t off = he - buf; buf = realloc(buf, cap *= 2); he = buf + off; }
                 r = recv(fd, buf + len, cap - len - 1, 0);
-                if (r <= 0) break;
+                if (r <= 0) { free(buf); return; }   // body cut short: no reply to half a prompt
                 len += r;
                 buf[len] = 0;
             }
