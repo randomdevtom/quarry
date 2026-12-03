@@ -101,6 +101,8 @@ svg { display: block; }
 .body ul, .body ol { margin: 0 0 10px; padding-left: 22px; } .body li { margin: 2px 0; }
 .body a { color: var(--ore); }
 .body code { font: 13px var(--mono); background: var(--code); border: 1px solid var(--line); padding: 1px 5px; border-radius: 5px; }
+.body .tbl { overflow-x: auto; margin: 0 0 10px; } .body table { border-collapse: collapse; font-size: 14px; } .body th, .body td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; vertical-align: top; } .body th { background: var(--code); font-weight: 600; }
+.body hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
 .body blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line2); color: var(--dim); }
 .cb { margin: 10px 0 12px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--code); }
 .cb .h { display: flex; justify-content: space-between; align-items: center; padding: 5px 8px 5px 12px; font: 12px var(--mono);
@@ -280,11 +282,17 @@ if (!settings.v) { if (settings.max === 2048) settings.max = 8192; settings.v = 
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = s => s.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 function inline(t) {
-  return t.replace(/`([^`\n]+)`/g, (m, c) => "<code>" + c + "</code>")
-          .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-          .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<i>$2</i>")
-          .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  // code spans first, kept out of the bold/italic/link rules (a*b*c inside backticks stays as is)
+  const spans = [];
+  t = t.replace(/`([^`\n]+)`/g, (m, c) => { spans.push("<code>" + c + "</code>"); return "\u0000" + (spans.length - 1) + "\u0000"; });
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+       .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<i>$2</i>")
+       .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
+       .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  return t.replace(/\u0000(\d+)\u0000/g, (m, i) => spans[+i]);
 }
+// a markdown table row: "| a | b |" -> ["a", "b"]
+const cells = ln => ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(x => x.trim());
 // code blocks that can be shown live: SVG drawings and HTML pages
 function previewKind(lang, code) {
   const l = (lang || "").toLowerCase(), c = code.trimStart().slice(0, 400).toLowerCase();
@@ -345,10 +353,23 @@ function md(src) {
     let para = [], list = null;
     const flush = () => { if (para.length) { out.push("<p>" + inline(para.join("<br>")) + "</p>"); para = []; } };
     const endList = () => { if (list) { out.push("</" + list + ">"); list = null; } };
-    for (const ln of lines) {
+    for (let k = 0; k < lines.length; k++) {
+      const ln = lines[k];
       let m;
       if (!ln.trim()) { flush(); endList(); continue; }
-      if ((m = ln.match(/^(#{1,3})\s+(.*)/))) { flush(); endList(); out.push("<h" + m[1].length + ">" + inline(m[2]) + "</h" + m[1].length + ">"); continue; }
+      // table: a "| a | b |" row followed by a "|---|---|" separator row
+      if (ln.includes("|") && k + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[k + 1])) {
+        flush(); endList();
+        const al = cells(lines[k + 1]).map(x => x.startsWith(":") && x.endsWith(":") ? "center" : x.endsWith(":") ? "right" : "");
+        const td = (tag, c, i) => "<" + tag + (al[i] ? ' style="text-align:' + al[i] + '"' : "") + ">" + inline(c) + "</" + tag + ">";
+        let h = '<div class="tbl"><table><thead><tr>' + cells(ln).map((c, i) => td("th", c, i)).join("") + "</tr></thead><tbody>";
+        k += 2;
+        for (; k < lines.length && lines[k].includes("|") && lines[k].trim(); k++) h += "<tr>" + cells(lines[k]).map((c, i) => td("td", c, i)).join("") + "</tr>";
+        k--;
+        out.push(h + "</tbody></table></div>"); continue;
+      }
+      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(ln)) { flush(); endList(); out.push("<hr>"); continue; }
+      if ((m = ln.match(/^(#{1,6})\s+(.*)/))) { flush(); endList(); const n = Math.min(3, m[1].length); out.push("<h" + n + ">" + inline(m[2]) + "</h" + n + ">"); continue; }
       if ((m = ln.match(/^\s*[-*•]\s+(.*)/))) { flush(); if (list !== "ul") { endList(); out.push("<ul>"); list = "ul"; } out.push("<li>" + inline(m[1]) + "</li>"); continue; }
       if ((m = ln.match(/^\s*\d+[.)]\s+(.*)/))) { flush(); if (list !== "ol") { endList(); out.push("<ol>"); list = "ol"; } out.push("<li>" + inline(m[1]) + "</li>"); continue; }
       if ((m = ln.match(/^&gt;\s?(.*)/))) { flush(); endList(); out.push("<blockquote>" + inline(m[1]) + "</blockquote>"); continue; }
