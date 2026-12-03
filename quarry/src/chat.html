@@ -9,7 +9,7 @@
 <style>
 :root {
   --bg: #151412; --side: #1b1a17; --panel: #211f1c; --raise: #2a2824; --line: #34312c; --line2: #423e37;
-  --text: #ece8e0; --dim: #a7a196; --faint: #77726a;
+  --text: #ece8e0; --dim: #a7a196; --faint: #8e887e;
   --ore: #d79a4a; --ore2: #a8743a; --ore3: #6f5130; --ore-ink: #1a140c;
   --good: #7fb685; --warn: #d9b35a; --bad: #e07a63;
   --code: #1a1916; --user: #2b2823;
@@ -19,14 +19,14 @@
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     --bg: #f5f2ec; --side: #ece7de; --panel: #fbf9f5; --raise: #ffffff; --line: #ddd6ca; --line2: #cbc2b3;
-    --text: #23201b; --dim: #615a50; --faint: #8f877b;
+    --text: #23201b; --dim: #615a50; --faint: #6f685d;
     --ore: #b3732a; --ore2: #8d5a22; --ore3: #5e3d17; --ore-ink: #fffaf2;
     --good: #3f7d48; --warn: #9a7420; --bad: #b4462f; --code: #f0ebe2; --user: #e8e1d5;
   }
 }
 :root[data-theme="light"] {
   --bg: #f5f2ec; --side: #ece7de; --panel: #fbf9f5; --raise: #ffffff; --line: #ddd6ca; --line2: #cbc2b3;
-  --text: #23201b; --dim: #615a50; --faint: #8f877b;
+  --text: #23201b; --dim: #615a50; --faint: #6f685d;
   --ore: #b3732a; --ore2: #8d5a22; --ore3: #5e3d17; --ore-ink: #fffaf2;
   --good: #3f7d48; --warn: #9a7420; --bad: #b4462f; --code: #f0ebe2; --user: #e8e1d5;
 }
@@ -59,6 +59,8 @@ svg { display: block; }
 :focus-visible { outline: 2px solid var(--ore); outline-offset: 2px; }
 #in:focus-visible { outline: 0; }
 .conv .x:hover { color: var(--bad); }
+@media (hover: none) { .conv .x { opacity: 1; } }   /* touch: no hover to reveal it */
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
 /* engine card */
 #engine { margin: 10px 12px 14px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
@@ -178,11 +180,12 @@ details.think .tx { padding: 0 14px 10px; color: var(--dim); font-size: 13.5px; 
 .sw span::after { content: ""; position: absolute; width: 11px; height: 11px; left: 2px; top: 2px; border-radius: 50%; background: var(--dim); transition: .15s; }
 .sw input:checked + span { background: var(--ore2); border-color: var(--ore2); }
 .sw input:checked + span::after { transform: translateX(13px); background: var(--ore-ink); }
+.sw input:focus-visible + span { outline: 2px solid var(--ore); outline-offset: 2px; }
 
 /* settings drawer */
 #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 92vw); background: var(--side); border-left: 1px solid var(--line);
-          transform: translateX(100%); transition: transform .2s; z-index: 30; display: flex; flex-direction: column; }
-#drawer.on { transform: none; }
+          transform: translateX(100%); transition: transform .2s, visibility 0s .2s; visibility: hidden; z-index: 30; display: flex; flex-direction: column; }
+#drawer.on { transform: none; visibility: visible; transition: transform .2s; }   /* hidden: Tab skips it when closed */
 #drawer header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
 #drawer .in { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
 .f label { display: flex; justify-content: space-between; color: var(--dim); font-size: 13px; margin-bottom: 6px; }
@@ -196,8 +199,8 @@ details.think .tx { padding: 0 14px 10px; color: var(--dim); font-size: 13.5px; 
 #scrim.on { display: block; }
 
 @media (max-width: 860px) {
-  #side { position: fixed; left: 0; top: 0; bottom: 0; z-index: 25; transform: translateX(-100%); transition: transform .2s; }
-  #side.on { transform: none; }
+  #side { position: fixed; left: 0; top: 0; bottom: 0; z-index: 25; transform: translateX(-100%); transition: transform .2s, visibility 0s .2s; visibility: hidden; }
+  #side.on { transform: none; visibility: visible; transition: transform .2s; }
   #menu { display: block; }
   .chips .opt { display: none; }
   .col { padding: 18px 16px 10px; }
@@ -255,7 +258,7 @@ details.think .tx { padding: 0 14px 10px; color: var(--dim); font-size: 13.5px; 
 
 <div id="scrim"></div>
 <div id="full" role="dialog" aria-label="Preview"><div class="fbar"><span class="lbl">Preview</span><button class="iconbtn" id="fclose" aria-label="Close preview"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div></div>
-<div id="drawer" aria-label="Settings">
+<div id="drawer" role="dialog" aria-modal="true" aria-label="Settings">
   <header>Settings <button class="iconbtn" id="dclose" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
   <div class="in">
     <div class="f"><label for="temp">Temperature <b id="tempv">0.60</b></label><input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.6"><small>0 = always the most likely token (repeatable).</small></div>
