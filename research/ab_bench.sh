@@ -3,8 +3,7 @@
 # Stops quarry.service while it runs (the model needs the RAM) and starts it again at the end.
 #   research/ab_bench.sh OLD_BINARY NEW_BINARY [runs per build, default 2]
 # The new build also runs with each setting in VARIANTS (name:VAR=value, space separated);
-# default: without the Q4_KR repack, with the two-layers-ahead prefetch, and with one prefetch in
-# flight (keeps an I/O thread free for demand misses). VARIANTS= skips them.
+# default: without the Q4_KR repack, and with the two-layers-ahead prefetch. VARIANTS= skips them.
 # Results: ~/.local/state/quarry/ab/<time>/summary.txt
 set -u
 OLD=${1:?old binary}; NEW=${2:?new binary}; RUNS=${3:-2}
@@ -15,7 +14,7 @@ OUT=~/.local/state/quarry/ab/$(date +%Y%m%d-%H%M); mkdir -p "$OUT"
 cp "$OLD" "$OUT/quarry-old"; cp "$NEW" "$OUT/quarry-new"
 systemctl --user stop quarry.service
 trap 'systemctl --user start quarry.service' EXIT
-VARIANTS=${VARIANTS-"nokr:QUARRY_NO_KR=1 ahead2:QUARRY_PF_AHEAD2=4 pf1:QUARRY_PF_INFLIGHT=1"}
+VARIANTS=${VARIANTS-"nokr:QUARRY_NO_KR=1 ahead2:QUARRY_PF_AHEAD2=4"}
 for i in $(seq "$RUNS"); do
   for b in old new $(for v in $VARIANTS; do echo "${v%%:*}"; done); do
     bin=$b; extra=()
