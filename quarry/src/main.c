@@ -632,6 +632,14 @@ static float *eng_prefill_(engine *e, const int *toks, int n) {
     if (getenv("QUARRY_PREFIX_DEBUG") && e->n_ctx_tokens > 3 && n > 3)
         fprintf(stderr, "[prefix: new %d %d %d %d, cached %d %d %d %d]\n", toks[0], toks[1], toks[2], toks[3],
                 e->ctx_tokens[0], e->ctx_tokens[1], e->ctx_tokens[2], e->ctx_tokens[3]);
+    if (e->lfm && e->lm.n_conv == 0) {
+        // attention only (MiniCPM5): the KV cache is positional, so any matching prefix is
+        // reused as it is; rows past it are overwritten. No snapshot needed.
+        float *lg = prefill(e, toks + common, n - common, common);
+        for (int i = common; i < n; i++) e->ctx_tokens[i] = toks[i];
+        e->n_ctx_tokens = n;
+        return lg;
+    }
     if (e->lfm || e->lag) {
         // the conv state can't be rewound: continue from the current end, or from the snapshot
         // taken before the last prompt's final <|im_start|>, or start over (attention KV is positional)
