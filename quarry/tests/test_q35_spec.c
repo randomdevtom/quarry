@@ -9,7 +9,7 @@
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s model\n", argv[0]); return 1; }
     q35_model m;
-    if (q35_load(&m, argv[1], 512)) return 1;
+    if (q35_load(&m, argv[1], 2048)) return 1;
     if (!m.has_mtp) { fprintf(stderr, "model has no MTP layer\n"); return 1; }
     const int n = 24, V = m.c.n_vocab;
     int ids[24];
@@ -58,6 +58,24 @@ int main(int argc, char **argv) {
             lg = q35_forward(&m, best, np + d);
         }
         if (pass) printf("fill on vs off: %d of %d steps differ -> %s\n", fd, nd, fd ? "NOT IDENTICAL" : "IDENTICAL");
+    }
+    // the verify pass deep into the context (attention spread over several 512-row chunks)
+    {
+        const int nl = 1101;
+        int *lp = malloc(4 * (nl + 2));
+        for (int i = 0; i < nl + 2; i++) lp[i] = 700 + (i * 7919) % 50000;
+        m.mtp_fill = 1;
+        q35_state_reset(&m);
+        q35_prefill(&m, lp, nl, 0);
+        memcpy(a0, q35_forward(&m, lp[nl], nl), 4 * V);
+        memcpy(a1, q35_forward(&m, lp[nl + 1], nl + 1), 4 * V);
+        q35_state_reset(&m);
+        q35_prefill(&m, lp, nl, 0);
+        q35_forward2(&m, lp[nl], lp[nl + 1], nl);
+        int d = 0;
+        for (int t = 0; t < 2; t++) d += memcmp(t ? a1 : a0, m.logits2[t], 4 * V) != 0;
+        printf("verify at position %d: %d of 2 tokens differ -> %s\n", nl, d, d ? "NOT IDENTICAL" : "IDENTICAL");
+        free(lp);
     }
     return 0;
 }

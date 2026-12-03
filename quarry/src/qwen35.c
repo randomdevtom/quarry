@@ -1021,9 +1021,10 @@ static inline __attribute__((always_inline)) void attn_rows_g(const q35_model *m
     int nck[16], ck[16], ib[17];
     ib[0] = 0;
     for (int h = 0; h < NKV; h++) {
-        nck[h] = rn[h] < 512 ? 1 : (rn[h] / 512 < 32 ? rn[h] / 512 : 32);
-        ck[h] = (rn[h] + nck[h] - 1) / nck[h];
-        if (ck[h] < 1) ck[h] = 1;
+        // fixed 512-row chunks: the partial sums then fall the same way for a query whatever
+        // the row count (the 2-token verify sees one more row, masked, than plain decoding)
+        nck[h] = rn[h] > 0 ? (rn[h] + 511) / 512 : 1;
+        ck[h] = 512;
         ib[h + 1] = ib[h] + nck[h];
     }
     const int nit = ib[NKV];
@@ -1058,7 +1059,15 @@ static inline __attribute__((always_inline)) void attn_rows_g(const q35_model *m
         }
     }
     #pragma omp parallel for schedule(static)
-    for (int th = 0; th < NQ * NH; th++) softmax_inplace(att[th / NH] + (size_t)(th % NH) * nc, rn[(th % NH) / gqa]);
+    for (int th = 0; th < NQ * NH; th++) {
+        // over the query's own rows only (masked ones at the end get exactly 0), so the first
+        // token of a 2-token verify gets the same weights as plain decoding
+        float *a = att[th / NH] + (size_t)(th % NH) * nc;
+        int n = rn[(th % NH) / gqa];
+        while (n > 0 && a[n - 1] == -INFINITY) n--;
+        softmax_inplace(a, n);
+        for (int j = n; j < rn[(th % NH) / gqa]; j++) a[j] = 0;
+    }
     // weighted values: per item, 64-row tiles, accumulators in registers per 16 dims
     #pragma omp parallel for schedule(dynamic, 1)
     for (int it = 0; it < nit; it++) {
