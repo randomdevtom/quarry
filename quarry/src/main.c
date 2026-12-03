@@ -198,10 +198,35 @@ static int eng_load(engine *e, const char *path, int n_ctx) {
     return 0;
 }
 
+// Control-token text inside user or tool content ("<|im_start|>" in a source file an agent reads)
+// must stay text, not become a real turn marker. protect_ctl() wraps each such occurrence in
+// \x01 ... \x02, and tokenize() reads those spans with special tokens off. Prompts without any
+// are tokenized exactly as before.
+#define CTL_ON '\x01'
+#define CTL_OFF '\x02'
 static int tokenize(engine *e, const char *text, int *out, int cap) {
-    int n = llama_tokenize(e->vocab, text, strlen(text), out, cap, false, true);
-    return n < 0 ? -1 : n;
+    if (!strchr(text, CTL_ON)) {
+        int n = llama_tokenize(e->vocab, text, strlen(text), out, cap, false, true);
+        return n < 0 ? -1 : n;
+    }
+    int n = 0;
+    const char *p = text;
+    while (*p) {
+        const int lit = *p == CTL_ON;
+        if (lit) p++;
+        const char *q = strchr(p, lit ? CTL_OFF : CTL_ON);
+        const size_t len = q ? (size_t)(q - p) : strlen(p);
+        if (len) {
+            const int k = llama_tokenize(e->vocab, p, (int)len, out + n, cap - n, false, !lit);
+            if (k < 0) return -1;
+            n += k;
+        }
+        p += len;
+        if (lit && *p == CTL_OFF) p++;
+    }
+    return n;
 }
+static void strip_ctl(char *s) { char *w = s; for (; *s; s++) if (*s != CTL_ON && *s != CTL_OFF) *w++ = *s; *w = 0; }
 
 static int piece(engine *e, int tok, char *buf, int cap) {
     // LFM writes tool calls with special tokens (<|tool_call_start|> ...): keep them as text
@@ -429,6 +454,7 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
     // those stay, they start new chats), then keep the newest files within the size budget
     DIR *dd = opendir(dir);
     if (!dd) return;
+    const int se = sys_end(e, toks, n);
     static char names[256][300]; time_t mt[256]; long long sz[256]; int nn = 0;
     static int *tb; static int tb_cap;
     if (tb_cap < n) { tb_cap = n; tb = realloc(tb, sizeof(int) * tb_cap); }
@@ -441,7 +467,9 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
         if (stat(fp, &sb) || !strcmp(fp, path)) { if (!strcmp(fp, path)) { snprintf(names[nn], sizeof names[nn], "%s", de->d_name); mt[nn] = sb.st_mtime; sz[nn++] = sb.st_size; } continue; }
         pc_hdr oh;
         const int on = pc_tokens(fp, tb, n, &oh);
-        if (on >= 1024 && on < n && !memcmp(tb, toks, sizeof(int) * on)) { unlink(fp); continue; }
+        // (the save that ends exactly at this conversation's system prompt stays: system prompts
+        // with a tool list are 1-7K tokens, and the next chat starts from it)
+        if (on >= 1024 && on < n && on != se && !memcmp(tb, toks, sizeof(int) * on)) { unlink(fp); continue; }
         snprintf(names[nn], sizeof names[nn], "%s", de->d_name); mt[nn] = sb.st_mtime; sz[nn++] = sb.st_size;
     }
     closedir(dd);
@@ -776,8 +804,11 @@ static float *eng_prefill_mm(engine *e, const char *prompt, int *toks, int *n_ou
         bms[nb++] = w.bitmap;
     }
     mtmd_input_chunks *ch = mtmd_input_chunks_init();
-    mtmd_input_text txt = {prompt, strlen(prompt), false, true};
+    char *plain = strdup(prompt);
+    strip_ctl(plain);   // mtmd tokenizes the text itself (with special tokens on)
+    mtmd_input_text txt = {plain, strlen(plain), false, true};
     const int rc = mtmd_tokenize(mc, ch, &txt, (const mtmd_bitmap *const *)bms, nb);
+    free(plain);
     for (int j = 0; j < nb; j++) mtmd_bitmap_free(bms[j]);
     if (rc) { mtmd_input_chunks_free(ch); *err = "[image processing failed]"; return NULL; }
     // flatten: token ids, and where each image chunk sits
@@ -1260,6 +1291,37 @@ static void sb_putn(sbuf *b, const char *s, size_t n) {
     b->p[b->n] = 0;
 }
 static void sb_put(sbuf *b, const char *s) { sb_putn(b, s, strlen(s)); }
+static char **g_ctl; static int g_nctl; static uint8_t g_ctl_first[256];
+static char *protect_ctl(engine *e, char *s) {
+    if (!g_ctl) {
+        const int nv = llama_vocab_n_tokens(e->vocab);
+        g_ctl = malloc(sizeof(char *) * (nv > 0 ? nv : 1));
+        for (int t = 0; t < nv; t++) {
+            if (!llama_vocab_is_control(e->vocab, t)) continue;
+            const char *tx = llama_vocab_get_text(e->vocab, t);
+            if (!tx || strlen(tx) < 3) continue;
+            g_ctl[g_nctl++] = strdup(tx);
+            g_ctl_first[(uint8_t)tx[0]] = 1;
+        }
+    }
+    if (!g_nctl || !s) return s;
+    int any = 0;
+    for (const char *p = s; *p && !any; p++)
+        if (g_ctl_first[(uint8_t)*p]) for (int i = 0; i < g_nctl && !any; i++) any = !strncmp(p, g_ctl[i], strlen(g_ctl[i]));
+    if (!any) return s;
+    sbuf b = {0};
+    sb_put(&b, "");
+    for (const char *p = s; *p;) {
+        int hit = -1;
+        if (g_ctl_first[(uint8_t)*p]) for (int i = 0; i < g_nctl && hit < 0; i++) if (!strncmp(p, g_ctl[i], strlen(g_ctl[i]))) hit = i;
+        if (hit < 0) { char c[2] = {*p++, 0}; sb_put(&b, c); continue; }
+        char on[2] = {CTL_ON, 0}, off[2] = {CTL_OFF, 0};
+        sb_put(&b, on); sb_put(&b, g_ctl[hit]); sb_put(&b, off);
+        p += strlen(g_ctl[hit]);
+    }
+    free(s);
+    return b.p;
+}
 
 // An assistant message's thinking (reasoning_content, as Quarry streams it) goes back into the
 // content as <think>...</think>, so the template can render it as the model generated it and the
@@ -2505,6 +2567,9 @@ static void handle(engine *e, int fd) {
                 roles[nm] = r ? json_str(skip_ws(r), NULL) : strdup("user");
                 if (!strcmp(roles[nm], "developer")) { free((char *)roles[nm]); roles[nm] = strdup("system"); }   // OpenAI's newer name for system
                 contents[nm] = with_reasoning(v, c ? content_text(c) : strdup(""));
+                // user and tool text: control-token strings in it stay text (assistant turns keep
+                // theirs: LFM/Laguna tool calls are written with special tokens)
+                if (!strcmp(roles[nm], "user") || !strcmp(roles[nm], "tool")) contents[nm] = protect_ctl(e, (char *)contents[nm]);
                 tcalls[nm] = json_get(v, "tool_calls");
                 nm++;
                 v = skip_ws(json_skip(v));
@@ -2559,7 +2624,7 @@ static void handle(engine *e, int fd) {
         for (char *c = rc.job; *c; c++) if (!isalnum((unsigned char)*c)) *c = '_';
         if (rc.job[0]) {   // remembered so a reloaded page that lost the job id can still find the reply
             free(e->job_q); e->job_q = NULL;
-            for (int i = nm - 1; i >= 0; i--) if (!strcmp(roles[i], "user")) { e->job_q = strndup(contents[i], 300); break; }
+            for (int i = nm - 1; i >= 0; i--) if (!strcmp(roles[i], "user")) { e->job_q = strndup(contents[i], 300); strip_ctl(e->job_q); break; }
             snprintf(e->job_running, sizeof e->job_running, "%s", rc.job);
         }
         if (stream) {
