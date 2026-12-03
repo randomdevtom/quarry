@@ -2747,7 +2747,7 @@ static void handle(engine *e, int fd) {
         }
         size_t content_len = rc.acc_len;
         char *calls = rc.tools ? parse_tool_calls(rc.acc, tools, rc.id, &content_len) : NULL;
-        if (calls && !strcmp(finish, "length") && !e->lfm && !e->lag) {
+        if (calls && !strcmp(finish, "length") && !e->lfm) {   // Laguna writes <tool_call>...</tool_call> too
             // cut off inside a call: a half-written call must not run (write_file with half a
             // file). Report the length limit with the text instead.
             const char *lastc = NULL;
