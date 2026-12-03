@@ -723,10 +723,11 @@ static void delta_net(q35_model *m, const q35_layer *L, int ri, const float *xn,
         // gated norm: rmsnorm(o_h) * w * silu(z_h)
         float *oh = o + (size_t)h * c->dv;
         const float *zh = z + (size_t)h * c->dv;
-        float ss = 0;
-        for (int j = 0; j < c->dv; j++) ss += oh[j] * oh[j];
-        const float r = 1.0f / sqrtf(ss / c->dv + c->eps);
-        for (int j = 0; j < c->dv; j++) oh[j] = oh[j] * r * L->ssm_norm[j] * siluf(zh[j]);
+        // vectorized, the same arithmetic as delta_net2 (speculative and plain decoding agree)
+        const __m512 rv = _mm512_set1_ps(1.0f / sqrtf(dotf(oh, oh, c->dv) / c->dv + c->eps));
+        for (int j = 0; j < c->dv; j += 16)
+            _mm512_storeu_ps(oh + j, _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(oh + j), rv),
+                             _mm512_loadu_ps(L->ssm_norm + j)), silu_ps(_mm512_loadu_ps(zh + j))));
     }
     q35_prof[7] += qnow() - td; td = qnow();
     qin q2;
@@ -1167,7 +1168,7 @@ static void moe(q35_model *m, int l, const float *xn, const float *xn_next, floa
     float *sg = s->t1, *su = s->t2;
     mv_job jobs[2] = {{&L->sh_gate, sg}, {&L->sh_up, su}};
     mv_multi(jobs, 2, &q);
-    for (int i = 0; i < c->n_ff_sh; i++) sg[i] = siluf(sg[i]) * su[i];
+    silu_mul(sg, su, c->n_ff_sh);
     qin q2;
     qin_init(&q2, sg, c->n_ff_sh, s->qk2, s->a_qs2, s->a_d2, s->a_s2);
     mv_job jd = {&L->sh_down, out};
@@ -1206,7 +1207,7 @@ static void moe(q35_model *m, int l, const float *xn, const float *xn_next, floa
         qin hq[16];
         for (int j = 0; j < nb; j++) {
             float *gg = G + j * F;
-            for (int i = 0; i < F; i++) gg[i] = siluf(gg[i]) * H[j * F + i];
+            silu_mul(gg, H + j * F, F);
             const int nbk = (F + QK_K - 1) / QK_K + 1;
             qin_init(&hq[j], gg, F, s->qk2 + j * nbk, s->a_qs2 + j * F, s->a_d2 + j * (F / 32 + 1), s->a_s2 + j * (F / 32 + 1));
             qin_need(&hq[j], dt);
