@@ -1,6 +1,6 @@
 # Night of 2026-12-02: Quarry + openLLinuxM
 
-Branch `night` (worktree ~/moe-engine-dev), 18 commits on top of 99ca769 (the `lfm2moe` checkout the
+Branch `night` (worktree ~/moe-engine-dev), 60+ commits on top of 99ca769 (the `lfm2moe` checkout the
 service runs). Nothing deployed; quarry.service was never stopped.
 
 ## Measured (side instance, 3GB cap, small cache, so speed numbers are relative only)
@@ -65,6 +65,13 @@ service runs). Nothing deployed; quarry.service was never stopped.
   LFM2/Laguna KV no longer committed up front.
 - Launcher without systemd: all quarry.env settings passed; restart waits for the old process.
 - Tested PF_INFLIGHT 1/3/4 and 3 io threads on a side instance: default (2) is best or equal.
+- GGUF reader hardened (fuzzed 32 corrupt headers: no crash). GPU tier checks its setup (compile-only).
+- Chat page: focus ring on the switch, closed panels out of Tab order, touch delete button,
+  reduced motion, faint text contrast. Makefile keeps -march/-fopenmp with an env CFLAGS.
+  Installer: one install/update at a time.
+- Output head study (300 real hidden states): the 4-bit pass never misses a top-20 token; a 2-bit pass
+  would miss 0.2-12% of top-20 entries and is only ~10% faster (the pass is compute-bound, ~14 ms).
+  Not changed.
 
 ## Tried and rejected
 - Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
