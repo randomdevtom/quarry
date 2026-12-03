@@ -43,6 +43,29 @@ service runs). Nothing deployed; quarry.service was never stopped.
   prompt; 32.7s -> 27.5s with the kernel change below). Same generated text.
 - kq_matmul unpacks each row pair once for all tokens: Q4_KR 1.1-1.3x, Q6_K 1.1-1.3x, bit-identical.
 
+## Morning (05:40-06:30): rest of the full read
+- Read the rest line by line (experts.c, quants.c, main.c, launch.c; two review agents, then fixes).
+- Kernels: Q6_K prompt tile uses integer group scales: 1.1-1.2x, slightly more exact (LFM2.5 text
+  changes at a near-tie). No overflow/lane bugs found in the other kernels.
+- Expert cache: an expert could be handed out unpinned when no slot was free (could be overwritten
+  while in use); a failed AIO drain could let a read land in a reused buffer; stale packed file check.
+- Server:
+  - Text like "<|im_start|>" inside a tool result (an agent reading main.c) became real turn markers.
+    Now stays text in user/tool messages (tested: write_file call with that literal comes back intact).
+  - The prefix cache deleted the system-prompt save after the first turn (every new chat re-read the
+    tool list). Kept now.
+  - A sleeping phone could hang a running reply (no send timeout on mid-generation requests).
+  - Chat page Stop cancelled other clients' requests; terminal Esc cancelled everything.
+  - JSON: over-read on truncated escapes, broken surrogates; tool args emitted raw only if valid JSON.
+  - 400 for empty/oversized message lists, 411 for chunked bodies, no reply to a cut body,
+    temperature null = default, tool_choice "none", finish_reason "length" when the context cut it,
+    unique ids, "created" field, Laguna half-written calls not run.
+- Chat page: markdown tables, rules, strikethrough; no bold/italic inside code spans.
+- KV: Qwen's KV file reserves its disk blocks (the disk is 98% full: a sparse file could SIGBUS);
+  LFM2/Laguna KV no longer committed up front.
+- Launcher without systemd: all quarry.env settings passed; restart waits for the old process.
+- Tested PF_INFLIGHT 1/3/4 and 3 io threads on a side instance: default (2) is best or equal.
+
 ## Tried and rejected
 - Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
   format change. Prototype: scratchpad only.
@@ -68,6 +91,7 @@ service runs). Nothing deployed; quarry.service was never stopped.
 ## Morning steps
 1. When nothing is using Quarry: `~/moe-engine-dev/research/ab_bench.sh /home/tom/moe-engine/quarry/build/quarry ~/moe-engine-dev/quarry/build/quarry`
    (stops the service, runs old, new, new without KR, new with QUARRY_PF_AHEAD2=4; ~15 min; restarts it).
+   Note: LFM2.5 and Qwen greedy text can differ from the old build at near-ties (more exact kernels).
    If ahead2 wins, add QUARRY_PF_AHEAD2=4 to ~/.config/quarry/quarry.env.
 2. If NEW is not slower: `cd ~/moe-engine && git merge night && cd quarry && make -j2`, then restart the service.
 
