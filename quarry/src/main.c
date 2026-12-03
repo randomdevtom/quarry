@@ -418,6 +418,10 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
         ok = fwrite(m->kc + off, 2, (size_t)n * kvd, f) == (size_t)n * kvd
           && fwrite(m->vc + off, 2, (size_t)n * kvd, f) == (size_t)n * kvd;
     }
+    // the draft layer's rows last (optional: files without them still load, and older builds
+    // stop reading before them)
+    if (ok && m->mtp_fill)
+        ok = fwrite(m->mtp_kc, 2, (size_t)n * kvd, f) == (size_t)n * kvd && fwrite(m->mtp_vc, 2, (size_t)n * kvd, f) == (size_t)n * kvd;
     if (fclose(f) || !ok || rename(tmp, path)) { unlink(tmp); return; }
     // drop older saves of this same conversation (a prefix of it, longer than a system prompt:
     // those stay, they start new chats), then keep the newest files within the size budget
@@ -484,6 +488,8 @@ static int pc_load(engine *e, const int *toks, int n, int at_least) {
         ok = fread(m->kc + off, 2, (size_t)h.n_tok * kvd, f) == (size_t)h.n_tok * kvd
           && fread(m->vc + off, 2, (size_t)h.n_tok * kvd, f) == (size_t)h.n_tok * kvd;
     }
+    if (ok && m->mtp_fill && fread(m->mtp_kc, 2, (size_t)h.n_tok * kvd, f) == (size_t)h.n_tok * kvd)
+        (void)!fread(m->mtp_vc, 2, (size_t)h.n_tok * kvd, f);   // missing in older files: drafts just start colder
     fclose(f);
     if (!ok) { unlink(best); return 0; }
     utime(best, NULL);
