@@ -2126,14 +2126,16 @@ static void acc_add(char **b, size_t *len, size_t *cap, const char *t, size_t l)
 }
 
 static void handle(engine *e, int fd);
+static int cors_for(const char *buf, const char *end, char *cors, size_t n);
+static void send_forbidden(int fd);
 
 // GET /v1/job?last=1: id and question of the last chat-page request, running or finished
-static void send_last_job(engine *e, int fd, int running) {
+static void send_last_job(engine *e, int fd, int running, const char *cors) {
     const char *id = running ? e->job_running : e->job_id;
-    char hdr[256];
+    char hdr[1024];
     if (!id[0] || !e->job_q) {
         const char *b = "{\"error\":\"no job\"}";
-        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s", strlen(b), b);
+        int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
         return;
     }
@@ -2142,7 +2144,7 @@ static void send_last_job(engine *e, int fd, int running) {
     json_escape(e->job_q, eq, lq * 6 + 16);
     char *b = malloc(strlen(eq) + 160);
     int bl = sprintf(b, "{\"id\":\"%s\",\"done\":%s,\"question\":\"%s\"}", id, running ? "false" : "true", eq);
-    int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
+    int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
     send_all(fd, hdr, n);
     send_all(fd, b, bl);
     free(eq); free(b);
@@ -2172,33 +2174,43 @@ static int serve_poll(req_ctx *r) {
         if (c < 0) break;
         struct timeval tv = {0, 500000};
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        char b[512] = {0};
+        char b[4096] = {0};
         ssize_t n = recv(c, b, sizeof b - 1, MSG_PEEK);
         char method[8] = {0}, path[256] = {0};
         if (n > 0) sscanf(b, "%7s %255s", method, path);
-        if (!strncmp(path, "/v1/cancel", 10)) {
+        // the requests answered here skip handle(), so they get its origin check here
+        char cors[640];
+        const char *he = n > 0 ? strstr(b, "\r\n\r\n") : NULL;
+        const int ok = cors_for(b, he ? he + 2 : b + (n > 0 ? n : 0), cors, sizeof cors);
+        if (!ok && (!strncmp(path, "/v1/cancel", 10) || !strncmp(path, "/v1/job", 7))) {
+            { char drain[4096]; (void)!recv(c, drain, sizeof drain, 0); }
+            send_forbidden(c);
+            close(c);
+        } else if (!strncmp(path, "/v1/cancel", 10)) {
             const char *id = strstr(path, "id=");
             if (!id || !r->job[0] || !strcmp(id + 3, r->job)) r->cancelled = 1;
-            const char *resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-            send(c, resp, strlen(resp), MSG_NOSIGNAL);
+            { char drain[4096]; (void)!recv(c, drain, sizeof drain, 0); }
+            char resp[1024];
+            int rn = snprintf(resp, sizeof resp, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: 11\r\n\r\n{\"ok\":true}", cors);
+            send_all(c, resp, rn);
             close(c);
         } else if (!strcmp(path, "/v1/job?last=1") && r->job[0]) {
-            { char drain[512]; (void)!recv(c, drain, sizeof drain, 0); }
-            send_last_job(e, c, 1);
+            { char drain[4096]; (void)!recv(c, drain, sizeof drain, 0); }
+            send_last_job(e, c, 1, cors);
             close(c);
         } else if (!strncmp(path, "/v1/job?partial=1&id=", 21) && r->job[0] && !strcmp(path + 21, r->job)) {
             // the chat page coming back (phone woke up, tab reloaded): the reply so far, while it is
             // still being written
-            { char drain[512]; (void)!recv(c, drain, sizeof drain, 0); }   // consume the request (it was only peeked)
+            { char drain[4096]; (void)!recv(c, drain, sizeof drain, 0); }   // consume the request (it was only peeked)
             const char *ct = r->acc ? r->acc : "", *rt = r->racc ? r->racc : "";
             size_t lc = strlen(ct), lr = strlen(rt);
             char *ec = malloc(lc * 6 + 16), *er = malloc(lr * 6 + 16);
             json_escape(ct, ec, lc * 6 + 16);
             json_escape(rt, er, lr * 6 + 16);
             size_t cap = strlen(ec) + strlen(er) + 256;
-            char *body = malloc(cap), hdr[256];
+            char *body = malloc(cap), hdr[1024];
             int bl = snprintf(body, cap, "{\"id\":\"%s\",\"done\":false,\"content\":\"%s\",\"reasoning\":\"%s\"}", r->job, ec, er);
-            int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", bl);
+            int hn = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
             send_all(c, hdr, hn);
             send_all(c, body, bl);
             free(ec); free(er); free(body);
@@ -2336,6 +2348,26 @@ static int origin_ok(const char *origin, const char *host) {
     return !strcmp(oh, "localhost") || !strncmp(oh, "127.", 4) || !strcmp(oh, "::1") || (hh[0] && !strcasecmp(oh, hh));
 }
 
+// the CORS headers for a request (empty without an Origin); 0 when its origin is refused
+static int cors_for(const char *buf, const char *end, char *cors, size_t n) {
+    cors[0] = 0;
+    const char *og = hdr_find(buf, end, "origin"), *ho = hdr_find(buf, end, "host");
+    if (!og) return 1;
+    char ov[300];
+    size_t k = 0;
+    while (og[k] && og[k] != '\r' && og[k] != '\n' && k + 1 < sizeof ov) { ov[k] = og[k]; k++; }
+    ov[k] = 0;
+    if (!origin_ok(ov, ho)) return 0;
+    snprintf(cors, n, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\nAccess-Control-Allow-Headers: *\r\n", ov);
+    return 1;
+}
+static void send_forbidden(int fd) {
+    const char *b = "{\"error\":\"cross-origin requests from this site are not allowed (QUARRY_CORS=* allows them)\"}";
+    char h2[256];
+    int n = snprintf(h2, sizeof h2, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", strlen(b));
+    send_all(fd, h2, n); send_all(fd, b, strlen(b));
+}
+
 static void handle(engine *e, int fd) {
     // read headers + body
     size_t cap = 1 << 16, len = 0;
@@ -2367,22 +2399,8 @@ static void handle(engine *e, int fd) {
     }
     char method[8] = {0}, path[256] = {0};
     sscanf(buf, "%7s %255s", method, path);
-    char cors[640] = "";
-    {
-        const char *hend = body ? body : buf + len;
-        const char *og = hdr_find(buf, hend, "origin"), *ho = hdr_find(buf, hend, "host");
-        char ov[300] = "";
-        if (og) { size_t k = 0; while (og[k] && og[k] != '\r' && og[k] != '\n' && k + 1 < sizeof ov) { ov[k] = og[k]; k++; } ov[k] = 0; }
-        if (og && !origin_ok(ov, ho)) {
-            const char *b = "{\"error\":\"cross-origin requests from this site are not allowed (QUARRY_CORS=* allows them)\"}";
-            char h2[256];
-            int n = snprintf(h2, sizeof h2, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n", strlen(b));
-            send_all(fd, h2, n); send_all(fd, b, strlen(b));
-            free(buf);
-            return;
-        }
-        if (og) snprintf(cors, sizeof cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\nAccess-Control-Allow-Headers: *\r\n", ov);
-    }
+    char cors[640];
+    if (!cors_for(buf, body ? body : buf + len, cors, sizeof cors)) { send_forbidden(fd); free(buf); return; }
     char hdr[1024];
     if (!strcmp(method, "OPTIONS")) {
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 204 No Content\r\nConnection: close\r\n%sContent-Length: 0\r\n\r\n", cors);
@@ -2402,7 +2420,7 @@ static void handle(engine *e, int fd) {
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %zu\r\n\r\n%s", cors, strlen(b), b);
         send_all(fd, hdr, n);
     } else if (!strcmp(path, "/v1/job?last=1")) {
-        send_last_job(e, fd, 0);
+        send_last_job(e, fd, 0, cors);
     } else if (!strncmp(path, "/v1/job", 7)) {
         // the kept reply of a chat-page request (requests are served in order, so it is finished)
         const char *id = strstr(path, "id=");
