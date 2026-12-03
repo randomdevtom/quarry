@@ -31,7 +31,7 @@
   --good: #3f7d48; --warn: #9a7420; --bad: #b4462f; --code: #f0ebe2; --user: #e8e1d5;
 }
 * { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; height: 100dvh; margin: 0; }
 body { background: var(--bg); color: var(--text); font: 15px/1.6 var(--sans); display: flex; overflow: hidden;
        -webkit-font-smoothing: antialiased; }
 button { font: inherit; color: inherit; cursor: pointer; }
@@ -54,7 +54,10 @@ svg { display: block; }
 .conv.on { background: var(--raise); color: var(--text); }
 .conv .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conv .x { opacity: 0; border: 0; background: none; color: var(--faint); padding: 2px 4px; border-radius: 4px; }
-.conv:hover .x, .conv.on .x { opacity: 1; }
+.conv:hover .x, .conv.on .x, .conv:focus-within .x { opacity: 1; }
+.conv .x.sure { color: var(--bad); opacity: 1; font-weight: 600; }
+:focus-visible { outline: 2px solid var(--ore); outline-offset: 2px; }
+#in:focus-visible { outline: 0; }
 .conv .x:hover { color: var(--bad); }
 
 /* engine card */
@@ -238,7 +241,7 @@ details.think .tx { padding: 0 14px 10px; color: var(--dim); font-size: 13.5px; 
     <div class="box">
       <button id="attach" aria-label="Attach images" title="Attach images (or paste / drop them)" hidden><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg></button>
       <input type="file" id="file" accept="image/*" multiple hidden>
-      <textarea id="in" rows="1" placeholder="Message Quarry…" autocomplete="off"></textarea>
+      <textarea id="in" rows="1" placeholder="Message Quarry…" aria-label="Message" autocomplete="off"></textarea>
       <button id="send" aria-label="Send" disabled><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </div>
     <div class="hint">
@@ -253,10 +256,10 @@ details.think .tx { padding: 0 14px 10px; color: var(--dim); font-size: 13.5px; 
 <div id="drawer" aria-label="Settings">
   <header>Settings <button class="iconbtn" id="dclose" aria-label="Close"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
   <div class="in">
-    <div class="f"><label>Temperature <b id="tempv">0.60</b></label><input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.6"><small>0 = always the most likely token (repeatable).</small></div>
-    <div class="f"><label>Max reply tokens <b id="maxv">8192</b></label><input type="range" id="max" min="256" max="16384" step="256" value="8192"><small>A long page or drawing can take 3000+ tokens (about 7 minutes).</small></div>
-    <div class="f"><label>System prompt</label><textarea id="sys" rows="4" placeholder="Optional instructions for every reply"></textarea></div>
-    <div class="f"><div class="row">Theme <select id="theme" style="width:auto"><option value="">System</option><option value="dark">Dark</option><option value="light">Light</option></select></div></div>
+    <div class="f"><label for="temp">Temperature <b id="tempv">0.60</b></label><input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.6"><small>0 = always the most likely token (repeatable).</small></div>
+    <div class="f"><label for="max">Max reply tokens <b id="maxv">8192</b></label><input type="range" id="max" min="256" max="16384" step="256" value="8192"><small>A long page or drawing can take 3000+ tokens (about 7 minutes).</small></div>
+    <div class="f"><label for="sys">System prompt</label><textarea id="sys" rows="4" placeholder="Optional instructions for every reply"></textarea></div>
+    <div class="f"><div class="row"><label for="theme">Theme</label> <select id="theme" style="width:auto"><option value="">System</option><option value="dark">Dark</option><option value="light">Light</option></select></div></div>
     <div class="f"><small>Settings and chats are saved in this browser only. The model runs on the machine serving this page; one reply is generated at a time.</small></div>
   </div>
 </div>
@@ -390,12 +393,22 @@ function renderSide() {
     if (g !== last) { const h = document.createElement("div"); h.className = "cgroup"; h.textContent = g; el.appendChild(h); last = g; }
     const d = document.createElement("div");
     d.className = "conv" + (c.id === cur ? " on" : "");
-    d.innerHTML = '<span class="t"></span><button class="x" title="Delete chat">✕</button>';
+    d.innerHTML = '<span class="t"></span><button class="x" title="Delete chat" aria-label="Delete chat">✕</button>';
     d.querySelector(".t").textContent = c.title || "New chat";
+    // keyboard: the row is a button (Enter/Space opens it); the ✕ asks once ("Delete?") before deleting
+    d.tabIndex = 0; d.setAttribute("role", "button");
+    if (c.id === cur) d.setAttribute("aria-current", "true");
+    d.onkeydown = e => { if ((e.key === "Enter" || e.key === " ") && e.target === d) { e.preventDefault(); d.click(); } };
     d.onclick = e => {
       if (busy) return;
-      if (e.target.classList.contains("x")) {
-        convs = convs.filter(x => x.id !== c.id); if (cur === c.id) cur = null;
+      const x = e.target.closest(".x");
+      if (x) {
+        if (!x.classList.contains("sure")) {
+          x.classList.add("sure"); x.textContent = "Delete?"; x.setAttribute("aria-label", "Confirm delete");
+          setTimeout(() => { if (x.isConnected) { x.classList.remove("sure"); x.textContent = "✕"; x.setAttribute("aria-label", "Delete chat"); } }, 3000);
+          return;
+        }
+        convs = convs.filter(y => y.id !== c.id); if (cur === c.id) cur = null;
         save(); renderSide(); renderMsgs(); return;
       }
       cur = c.id; save(); renderSide(); renderMsgs(); closeSide();
@@ -511,11 +524,12 @@ async function send(text, images) {
   ctl.job = job;
   c.pending = job; save();   // survives the tab being discarded while the phone sleeps
   const t0 = performance.now();
-  let tFirst = 0, ntok = 0, usage = null, last = 0, finished = false;
+  let tFirst = 0, ntok = 0, usage = null, last = 0, finished = false, httpErr = "";
   const tick = setInterval(() => {
     if (!tFirst) { m.status = (looking ? "Looking at the image… " : "Reading your message… ") + ((performance.now() - t0) / 1000).toFixed(0) + "s"; fillAsst(el, m, true); }
   }, 1000);
-  const draw = () => { const t = performance.now(); if (t - last > 60) { last = t; fillAsst(el, m, true); scrollDown(); } };
+  // the whole reply is re-rendered each time: redraw less often as it grows (cost stays linear)
+  const draw = () => { const t = performance.now(); if (t - last > 60 + (m.content.length + m.think.length) / 40) { last = t; fillAsst(el, m, true); scrollDown(); } };
   try {
     const msgs = [];
     if (settings.sys.trim()) msgs.push({role: "system", content: settings.sys.trim()});
@@ -527,7 +541,12 @@ async function send(text, images) {
       body: JSON.stringify({model: "quarry", stream: true, temperature: settings.temp, max_tokens: settings.max,
                             chat_template_kwargs: {enable_thinking: settings.think}, quarry_job: job, messages: msgs})
     });
-    if (!r.ok) throw new Error("The server answered " + r.status);
+    if (!r.ok) {   // a real error from the server: show it, don't treat it as a lost connection
+      let t = ""; try { t = (await r.text()).trim().slice(0, 300); } catch (e) {}
+      httpErr = "The server answered " + r.status + (t ? ": " + t : "") + ".";
+      finished = true;
+      throw new Error(httpErr);
+    }
     const rd = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
@@ -555,7 +574,8 @@ async function send(text, images) {
   } catch (e) { /* stream lost (phone asleep, network change): recovered below */ }
   clearInterval(tick);
   let gen = usage ? usage.completion_tokens : ntok, secs = tFirst ? (performance.now() - tFirst) / 1000 : 0, pr = tFirst ? (tFirst - t0) / 1000 : 0;
-  if (!finished && !ctl.signal.aborted) {
+  if (httpErr) m.error = httpErr;
+  else if (!finished && !ctl.signal.aborted) {
     // the server keeps generating when the connection drops; fetch the finished reply
     const r = await recover(job, m, el);
     if (r) { m.content = r.content; m.think = r.reasoning; gen = r.gen_tokens; secs = r.gen_s; pr = r.prompt_s; }
