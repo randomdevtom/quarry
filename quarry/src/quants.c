@@ -1128,6 +1128,44 @@ static inline __attribute__((always_inline)) void kq_tile(int type, const uint8_
         for (int t = 0; t < nt; t++) out[(size_t)t * ldy + a] = _mm512_reduce_add_ps(F[a][t]);
 }
 
+// the same 2-row x 4-token tile with the rows already unpacked (U: [row][block][4] vectors, SV:
+// [row][block][4] scale vectors, OV: [row][block]); for more than 4 tokens, each row is unpacked
+// once instead of once per 4 tokens
+static inline __attribute__((always_inline)) void kq_tile_pre(int type, const __m512i *U, const __m512 *SV, const __m512 *OV,
+                    int nb, const block_q8_K *const *x, const float *const *xs, float *out, int ldy) {
+    __m512 F[2][4];
+    for (int a = 0; a < 2; a++) for (int t = 0; t < 4; t++) F[a][t] = _mm512_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        for (int t = 0; t < 4; t++) {
+            const int8_t *q = x[t][b].qs;
+            const __m512i x0 = _mm512_loadu_si512((const void *)q), x1 = _mm512_loadu_si512((const void *)(q + 64));
+            const __m512i x2 = _mm512_loadu_si512((const void *)(q + 128)), x3 = _mm512_loadu_si512((const void *)(q + 192));
+            const __m512 dx = _mm512_set1_ps(x[t][b].d), xsv = _mm512_loadu_ps(xs[t] + b * 16);
+            for (int a = 0; a < 2; a++) {
+                const __m512i *u = U + ((size_t)a * nb + b) * 4;
+                const __m512 *sv = SV + ((size_t)a * nb + b) * 4;
+                __m512 f;
+                if (type == GT_Q4_KR) {
+                    __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u[0], x0);
+                    acc = _mm512_dpbusd_epi32(acc, u[1], x1);
+                    acc = _mm512_dpbusd_epi32(acc, u[2], x2);
+                    acc = _mm512_dpbusd_epi32(acc, u[3], x3);
+                    f = _mm512_mul_ps(_mm512_cvtepi32_ps(acc), sv[0]);
+                } else {
+                    f = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u[0], x0)), sv[0]);
+                    f = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u[1], x1)), sv[1], f);
+                    f = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u[2], x2)), sv[2], f);
+                    f = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u[3], x3)), sv[3], f);
+                }
+                F[a][t] = _mm512_fmadd_ps(f, dx, F[a][t]);
+                F[a][t] = _mm512_fnmadd_ps(OV[(size_t)a * nb + b], xsv, F[a][t]);
+            }
+        }
+    }
+    for (int a = 0; a < 2; a++)
+        for (int t = 0; t < 4; t++) out[(size_t)t * ldy + a] = _mm512_reduce_add_ps(F[a][t]);
+}
+
 int kq_supported(int type) { return type == GT_Q4_KR || type == 14 /* Q6_K */; }
 
 void kq_xs(const block_q8_K *x, int n, float *xs) {
@@ -1139,11 +1177,35 @@ void kq_xs(const block_q8_K *x, int n, float *xs) {
 
 void kq_matmul(int type, const uint8_t *base, uint64_t rb, int rows, int cols, int T,
                const block_q8_K *const *x, const float *const *xs, float *Y, int ldy) {
-    const int npair = (rows + 1) / 2;
-    #pragma omp parallel for schedule(dynamic, 4)
+    const int npair = (rows + 1) / 2, nb = cols / QK_K;
+    static int pre_off = -1;
+    if (pre_off < 0) pre_off = getenv("QUARRY_KQ_NOPRE") != NULL;
+    const int pre = T > 4 && !pre_off && nb <= 64;
+    #pragma omp parallel
+    {
+    __m512i U[2 * 64 * 4];
+    __m512 SV[2 * 64 * 4], OV[2 * 64];
+    #pragma omp for schedule(dynamic, 4)
     for (int p = 0; p < npair; p++) {
         const int r0 = 2 * p, nr = rows - r0 < 2 ? rows - r0 : 2;
         const uint8_t *rw[2] = {base + (uint64_t)r0 * rb, base + (uint64_t)(r0 + nr - 1) * rb};
+        if (pre && nr == 2) {
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < nb; b++) {
+                    __m512i *u = U + ((size_t)a * nb + b) * 4;
+                    __m512 *sv = SV + ((size_t)a * nb + b) * 4;
+                    if (type == GT_Q4_KR) q4kr_row_block((const block_q4_K *)rw[a] + b, u, &sv[0], &OV[a * nb + b]);
+                    else q6k_row_block((const block_q6_K *)rw[a] + b, u, sv, &OV[a * nb + b]);
+                }
+            int t = 0;
+            for (; t + 4 <= T; t += 4) {
+                float *o = Y + (size_t)t * ldy + r0;
+                if (type == GT_Q4_KR) kq_tile_pre(GT_Q4_KR, U, SV, OV, nb, x + t, xs + t, o, ldy);
+                else kq_tile_pre(14, U, SV, OV, nb, x + t, xs + t, o, ldy);
+            }
+            if (t < T) kq_tile(type, rw, 2, cols, T - t, x + t, xs + t, Y + (size_t)t * ldy + r0, ldy);
+            continue;
+        }
         for (int t = 0; t < T; t += 4) {
             const int nt = T - t < 4 ? T - t : 4;
             float *o = Y + (size_t)t * ldy + r0;
@@ -1153,6 +1215,7 @@ void kq_matmul(int type, const uint8_t *base, uint64_t rb, int rows, int cols, i
                 else kq_tile(14, rw, 2, cols, 4, x + t, xs + t, o, ldy);
             } else kq_tile(type, rw, nr, cols, nt, x + t, xs + t, o, ldy);
         }
+    }
     }
 }
 
