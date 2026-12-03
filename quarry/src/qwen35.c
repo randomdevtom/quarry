@@ -198,7 +198,9 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
     if (getenv("QUARRY_TOPK") && atoi(getenv("QUARRY_TOPK")) > 0 && atoi(getenv("QUARRY_TOPK")) < c->n_used) c->n_used = atoi(getenv("QUARRY_TOPK"));
     const qg_tensor *emb = find(g, "token_embd.weight", 1);
     c->n_vocab = emb->ne[1];
-    if ((!c->mellum && c->dk != c->dv) || c->hd > 512 || c->hd % 128 || c->n_head / c->n_head_kv > 8 || c->n_used > 16 || c->n_conv > 8 || c->conv_dim % 16 || c->dv % 16) { fprintf(stderr, "qwen35: unsupported shape\n"); return -1; }
+    if ((!c->mellum && c->dk != c->dv) || c->hd > 512 || c->hd % 128 || c->n_head / c->n_head_kv > 8 || c->n_used > 16 || c->n_conv > 8 || c->conv_dim % 16 || c->dv % 16 || c->n_expert > 512) { fprintf(stderr, "qwen35: unsupported shape\n"); return -1; }
+    // the 2-token verify keeps at most 16 (expert, token) pairs per layer
+    if (m->has_mtp && 2 * c->n_used > 16) { fprintf(stderr, "qwen35: %d experts per token: speculative decoding off\n", c->n_used); m->has_mtp = 0; }
 
     m->tok_embd = mat(g, "token_embd.weight", 0, 1);
     m->output_norm = f32(g, "output_norm.weight");
@@ -404,19 +406,22 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
 
 size_t q35_state_bytes(const q35_model *m) {
     const q35_cfg *c = &m->c;
-    return (size_t)m->n_rec * c->n_vh * c->dv * c->dk * 4 + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4;
+    // + the last hidden state: the draft layer's next KV row is built from it
+    return (size_t)m->n_rec * c->n_vh * c->dv * c->dk * 4 + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4 + (size_t)c->n_embd * 4;
 }
 void q35_state_save(const q35_model *m, void *dst) {
     const q35_cfg *c = &m->c;
     const size_t h = (size_t)c->n_vh * c->dv * c->dk * 4;
     for (int r = 0; r < m->n_rec; r++) memcpy((char *)dst + r * h, m->sp[r], h);
     memcpy((char *)dst + m->n_rec * h, m->conv, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
+    memcpy((char *)dst + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4, m->hlast, (size_t)c->n_embd * 4);
 }
 void q35_state_load(q35_model *m, const void *src) {
     const q35_cfg *c = &m->c;
     const size_t h = (size_t)c->n_vh * c->dv * c->dk * 4;
     for (int r = 0; r < m->n_rec; r++) memcpy(m->sp[r], (const char *)src + r * h, h);
     memcpy(m->conv, (const char *)src + m->n_rec * h, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
+    memcpy(m->hlast, (const char *)src + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4, (size_t)c->n_embd * 4);
     m->mtp_n = 0;
 }
 void q35_state_reset(q35_model *m) {
@@ -1739,6 +1744,8 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
     qin q0, q1;
     qin_init(&q0, xn0, D, s0->qk, s0->a_qs, s0->a_d, s0->a_s);
     qin_init(&q1, xn1, D, s1->qk, s1->a_qs, s1->a_d, s1->a_s);
+    if (!L->sh_gate.data) { memset(out0, 0, D * 4); memset(out1, 0, D * 4); }   // no shared expert (Mellum)
+    else {
     mv2_job jobs[2] = {{&L->sh_gate, s0->t1, s1->t1}, {&L->sh_up, s0->t2, s1->t2}};
     mv_multi2(jobs, 2, &q0, &q1);
     silu_mul(s0->t1, s0->t2, c->n_ff_sh);
@@ -1750,6 +1757,7 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
     mv_multi2(&jd, 1, &p0, &p1);
     const float g0 = sigmoidf(dotf(L->shexp_gate, xn0, D)), g1 = sigmoidf(dotf(L->shexp_gate, xn1, D));
     for (int i = 0; i < D; i++) { out0[i] *= g0; out1[i] *= g1; }
+    }
     q35_prof[4] += qnow() - t0;
 
     t0 = qnow();
@@ -2592,8 +2600,11 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
                 TOPUP();
                 int k = 0;
                 while (miss[k] != e) k++;
-                h = hq[k];
-                experts_stream_get(m->experts, h, &gw, &uw, &dw);
+                if (k < issued) { h = hq[k]; experts_stream_get(m->experts, h, &gw, &uw, &dw); }
+                else {   // no staging slot was free (QUARRY_STAGE_SLOTS=0): through the cache
+                    experts_begin_layer(m->experts, l, &e, 1);
+                    experts_get(m->experts, l, e, &gw, &uw, &dw);
+                }
                 q35_mp[4] += qnow() - te; te = qnow();
             }
             const int n = b->cnt[e], o0 = b->off[e];
@@ -2602,7 +2613,7 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
             mm_any(ut, uw, urb, F, D, b->GX, D, n, b->H, F);
             silu_mul(b->G, b->H, (size_t)n * F);
             mm_any(dt, dw, drb, D, F, b->G, F, n, b->EO, D);
-            if (pass == 0) experts_release(m->experts, l, e);
+            if (pass == 0 || h < 0) experts_release(m->experts, l, e);
             else experts_stream_done(m->experts, h);
             q35_mp[2 + pass] += qnow() - te;
             #pragma omp parallel for schedule(static)
