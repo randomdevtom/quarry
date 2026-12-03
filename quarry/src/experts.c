@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -418,7 +419,11 @@ struct expert_store *experts_open_src(const expert_src *src) {
         uint64_t o = 0;
         for (int l = 0; l < s->n_layer; l++) { s->pk_base[l] = o; o += lsize[l] * s->n_expert; }
         int fdp = open(src->packed, O_RDONLY | O_DIRECT);
-        if (fdp >= 0 && (uint64_t)lseek(fdp, 0, SEEK_END) == o) s->fd_packed = fdp;
+        // same size, and written after the model file (a re-quantized model with the same layout
+        // would otherwise run on the old weights)
+        struct stat sm, sp;
+        const int fresh = fdp >= 0 && !fstat(s->fd, &sm) && !fstat(fdp, &sp) && sp.st_mtime >= sm.st_mtime;
+        if (fdp >= 0 && fresh && (uint64_t)lseek(fdp, 0, SEEK_END) == o) s->fd_packed = fdp;
         else {
             if (fdp >= 0) close(fdp);
             fprintf(stderr, "quarry: %s does not match this model, not used\n", src->packed);
