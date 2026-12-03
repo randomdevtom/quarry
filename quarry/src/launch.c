@@ -1187,10 +1187,23 @@ static int server_ctl(const char *what) {
     return 0;
 }
 
+// the server is not running and not starting: failed, stopped, or (without systemd) its process
+// is gone. wait_ready stops waiting then, instead of spinning for 15 minutes.
 static int server_failed(void) {
-    if (!have_systemd()) return 0;
-    char *av[] = {"systemctl", "--user", "is-failed", "-q", "quarry.service", NULL};
-    return run_argv(av, 1) == 0;
+    if (!have_systemd()) {
+        char pp[4096], line[64];
+        pid_path(pp, sizeof pp);
+        FILE *f = fopen(pp, "r");
+        int pid = f && fgets(line, sizeof line, f) ? atoi(line) : 0;
+        if (f) fclose(f);
+        return pid > 1 && kill(pid, 0) != 0 && errno == ESRCH;
+    }
+    char *av[] = {"systemctl", "--user", "is-active", "quarry.service", NULL};
+    char *out = run_capture(av, NULL);
+    int failed = out && !strncmp(out, "failed", 6);
+    int down = out && (!strncmp(out, "inactive", 8) || failed);
+    free(out);
+    return down;
 }
 
 // wait until the server answers (the model takes a while to load)
