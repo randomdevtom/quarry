@@ -130,7 +130,9 @@ qgpu *gpu_open(int n_layer, int n_expert, int n_used, int D, int F, const int *t
     double per = 0;
     for (int l = 0; l < n_layer; l++)
         per += ggml_row_size(types[l * 3 + 0], D) * F + ggml_row_size(types[l * 3 + 1], D) * F + ggml_row_size(types[l * 3 + 2], F) * D;
-    int cap = (int)(gb * 1e9 / per);
+    if (per <= 0 || gb <= 0) { fprintf(stderr, "quarry: GPU %s: no free memory reported, not used\n", ggml_backend_dev_name(dev)); return NULL; }
+    const double capd = gb * 1e9 / per;
+    int cap = capd > n_expert ? n_expert : (int)capd;
     if (cap > n_expert) cap = n_expert;
     if (cap < 1) { fprintf(stderr, "quarry: GPU %s has too little free memory, not used\n", ggml_backend_dev_name(dev)); return NULL; }
 
@@ -142,6 +144,7 @@ qgpu *gpu_open(int n_layer, int n_expert, int n_used, int D, int F, const int *t
     struct ggml_init_params wp = {ggml_tensor_overhead() * (n_layer * 3 + 4), NULL, true};
     g->wctx = ggml_init(wp);
     g->W = calloc(n_layer * 3, sizeof *g->W);
+    if (!g->wctx || !g->W) { gpu_close(g); return NULL; }
     // allocate; on failure (fragmented or over-reported VRAM) retry smaller
     for (;;) {
         for (int l = 0; l < n_layer; l++) {
@@ -174,11 +177,14 @@ qgpu *gpu_open(int n_layer, int n_expert, int n_used, int D, int F, const int *t
     g->ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g->be));
     struct ggml_tensor *x, *ids, *w;
     struct ggml_cgraph *gf = build(g, 0, 2, n_used, &x, &ids, &w);
-    ggml_gallocr_reserve(g->ga, gf);
+    // the weights took nearly all free VRAM: if the compute buffer does not fit, run on the CPU
+    // instead of failing later in the middle of a reply
+    const int reserved = g->ga && ggml_gallocr_reserve(g->ga, gf);
     ggml_free(g->cctx); g->cctx = NULL;
+    if (!reserved) { fprintf(stderr, "quarry: GPU %s: no room for the compute buffer, GPU not used\n", g->name); gpu_close(g); return NULL; }
     pthread_mutex_init(&g->mu, NULL);
     pthread_cond_init(&g->cv, NULL);
-    pthread_create(&g->th, NULL, worker, g);
+    if (pthread_create(&g->th, NULL, worker, g)) { g->th = 0; gpu_close(g); return NULL; }
     fprintf(stderr, "quarry: GPU %s: %d of %d experts per layer in VRAM (%.1f GB)\n",
             g->name, cap, n_expert, per * cap / 1e9);
     return g;
