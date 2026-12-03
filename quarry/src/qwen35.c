@@ -2679,6 +2679,7 @@ static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, in
     else for (int t = 0; t < T; t++) embed(m, tokens[t], b->X + (size_t)t * D);
     for (int l = 0; l < c->n_layer; l++) {
         const q35_layer *L = &m->layers[l];
+        quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
         if (quarry_poll) quarry_poll();
         if (quarry_abort && tokens) return 1;
         #pragma omp parallel for schedule(static)

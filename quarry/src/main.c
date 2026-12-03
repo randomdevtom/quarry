@@ -74,6 +74,7 @@ typedef struct {
     ink_model im;
     q35_model qm;
     int lfm;                           // 1: LFM2 MoE (short conv + attention)
+    int mcpm;                          // with lfm: MiniCPM5 MoE (same engine, its own chat format)
     lfm_model lm;
     int lag;                           // 1: Laguna (full + sliding-window attention MoE)
     lag_model gm;
@@ -94,6 +95,8 @@ typedef struct {
     int last_prompt, last_gen;         // last request: tokens and seconds (for /v1/stats)
     double last_t_prompt, last_t_gen;
     long n_requests;
+    int pf_busy, pf_base, pf_end;      // a prompt being read: from position pf_base to pf_end (/v1/stats)
+    double pf_t0;
     double t_active;                   // when the last request finished (or the server started): idle_s in /v1/stats
     // server: connections that arrive during a generation wait here (handled after it), and the
     // last reply of a chat-page request is kept so the page can fetch it after losing the stream
@@ -175,12 +178,13 @@ static int eng_load(engine *e, const char *path, int n_ctx) {
         e->t_im_start = llama_tokenize(e->vocab, "<|im_start|>", 12, t, 8, false, true) == 1 ? t[0] : -1;
     } else if (e->lfm) {
         if (lfm_load(&e->lm, path, n_ctx)) return -1;
-        e->snap = malloc(lfm_state_bytes(&e->lm));
-        e->snap2 = malloc(lfm_state_bytes(&e->lm));
+        e->mcpm = e->lm.c.mcpm;
+        e->snap = malloc(lfm_state_bytes(&e->lm) + 1);
+        e->snap2 = malloc(lfm_state_bytes(&e->lm) + 1);
         int t[8];
         e->t_think_end = llama_tokenize(e->vocab, "</think>", 8, t, 8, false, true) == 1 ? t[0] : -1;
         e->t_think_open = llama_tokenize(e->vocab, "<think>", 7, t, 8, false, true) == 1 ? t[0] : -1;
-        e->t_tool_end = llama_tokenize(e->vocab, "<|tool_call_end|>", 17, t, 8, false, true) == 1 ? t[0] : -1;
+        e->t_tool_end = e->mcpm ? -1 : llama_tokenize(e->vocab, "<|tool_call_end|>", 17, t, 8, false, true) == 1 ? t[0] : -1;
         e->t_im_start = llama_tokenize(e->vocab, "<|im_start|>", 12, t, 8, false, true) == 1 ? t[0] : -1;
     } else if (e->lag) {
         if (lag_load(&e->gm, path, n_ctx)) return -1;
@@ -311,6 +315,8 @@ static float *fwd(engine *e, int tok, int pos) {
     return e->lag ? lag_forward(&e->gm, tok, pos) : e->lfm ? lfm_forward(&e->lm, tok, pos) : e->q35 ? q35_forward(&e->qm, tok, pos) : e->ink ? ink_forward(&e->im, tok, pos) : model_forward(&e->m, tok, pos);
 }
 static float *prefill(engine *e, const int *toks, int n, int pos0) {
+    if (e->pf_busy && e->pf_base < 0) { e->pf_base = pos0; e->pf_t0 = now(); }
+    quarry_pf_prog = pos0;
     if (e->lag) return lag_prefill(&e->gm, toks, n, pos0);
     if (e->lfm) return lfm_prefill(&e->lm, toks, n, pos0);
     if (e->q35) return q35_prefill(&e->qm, toks, n, pos0);
@@ -609,7 +615,14 @@ static uint8_t *lite_marks(engine *e, const int *toks, int n) {
 }
 
 // feed prompt tokens, reusing the KV of the longest common prefix
+static float *eng_prefill_(engine *e, const int *toks, int n);
 static float *eng_prefill(engine *e, const int *toks, int n) {
+    e->pf_busy = 1; e->pf_base = -1; e->pf_end = n;
+    float *lg = eng_prefill_(e, toks, n);
+    e->pf_busy = 0;
+    return lg;
+}
+static float *eng_prefill_(engine *e, const int *toks, int n) {
     int common = 0;
     while (common < n && common < e->n_ctx_tokens && e->ctx_tokens[common] == toks[common]) common++;
     if (common == n) common = n - 1;   // need logits for the last token
@@ -963,7 +976,7 @@ static void eng_generate(engine *e, const char *prompt, int max_tokens, float te
     t0 = now();
     char buf[256];
     int pos = n, g = 0;
-    e->mode = e->ink ? 0 : (e->q35 || e->lag) && e->think ? 1 : 2;
+    e->mode = e->ink ? 0 : (e->q35 || e->lag || e->mcpm) && e->think ? 1 : 2;
     e->trim_lead = e->lag;   // Laguna: the answer starts on the line after the prompt's </think>
     // Qwen3.5/3.6 with an MTP layer: draft one token, verify two at a time (output unchanged:
     // greedy keeps the draft only if it is the argmax; sampling uses the speculative rule)
@@ -1032,6 +1045,7 @@ static void eng_save_prompt_state(engine *e) {
 static char *chat_q35(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 static char *chat_lag(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 static char *chat_mellum(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
+static char *chat_mcpm(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 
 static engine *g_eng;
 // chat prompt from role/content pairs: ChatML for Qwen, Inkling's own format otherwise
@@ -1107,7 +1121,8 @@ static int cmd_run(engine *e, const char *prompt, int n, float temp) {
         e->think = e->think_default;
         char *p = e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcnull, nm, NULL, e->think)
                 : e->q35 ? chat_q35(roles, contents, tcnull, nm, NULL, e->think)
-                : e->lag ? chat_lag(roles, contents, tcnull, nm, NULL, e->think) : chatml(roles, contents, nm);
+                : e->lag ? chat_lag(roles, contents, tcnull, nm, NULL, e->think)
+                : e->mcpm ? chat_mcpm(roles, contents, tcnull, nm, NULL, e->think) : chatml(roles, contents, nm);
         char *reply = calloc(1, 1 << 20);
         gen_stats st = {0};
         acc_t acc = {reply, 0};
@@ -2127,7 +2142,149 @@ static const char *param_end(const char *vs, const char *lim) {
 
 // split generated text into content (before the first <tool_call>) and an OpenAI tool_calls
 // JSON array (NULL when there are no calls)
+// MiniCPM5 MoE (its GGUF chat template): BOS, ChatML, a system turn with the tool list, every
+// assistant turn with its think block (empty when there was none), tool results as
+// <tool_response> blocks in a user turn. Tool calls:
+// <function name="f"><param name="p">value</param></function>, a value with <, & or a newline
+// wrapped in <![CDATA[...]]>.
+static void mcpm_put_value(sbuf *b, const char *v) {
+    if (strpbrk(v, "<&\n")) { sb_put(b, "<![CDATA["); sb_put(b, v); sb_put(b, "]]>"); }
+    else sb_put(b, v);
+}
+static char *chat_mcpm(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think) {
+    sbuf b = {0};
+    if (g_eng && g_eng->vocab) { const char *bos = llama_vocab_get_text(g_eng->vocab, llama_vocab_bos(g_eng->vocab)); if (bos) sb_put(&b, bos); }
+    const int has_tools = tools && *skip_ws(tools) == '[' && *skip_ws(skip_ws(tools) + 1) != ']';
+    const int sys0 = n > 0 && !strcmp(roles[0], "system");
+    if (has_tools) {
+        sbuf td = {0};
+        sb_put(&td, "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+        const char *nx, *t = json_arr_next(tools, &nx);
+        for (; t; t = json_arr_next(nx, &nx)) { char *raw = json_raw(t); sb_put(&td, "\n"); sb_put(&td, raw); free(raw); }
+        sb_put(&td, "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
+        sb_put(&b, "<|im_start|>system\n");
+        if (sys0) { sb_put(&b, contents[0]); sb_put(&b, "\n\n"); }
+        sb_put(&b, td.p);
+        sb_put(&b, "<|im_end|>\n");
+        free(td.p);
+    } else if (sys0) {
+        sb_put(&b, "<|im_start|>system\n"); sb_put(&b, contents[0]); sb_put(&b, "<|im_end|>\n");
+    }
+    for (int i = sys0; i < n; i++) {
+        const char *r = roles[i];
+        if (!strcmp(r, "user") || !strcmp(r, "system")) {
+            sb_put(&b, "<|im_start|>"); sb_put(&b, r); sb_put(&b, "\n"); sb_put(&b, contents[i]); sb_put(&b, "<|im_end|>\n");
+        } else if (!strcmp(r, "assistant")) {
+            const char *c = contents[i], *te = strstr(c, "</think>"), *rs = NULL;
+            size_t rl = 0;
+            if (te) {
+                const char *ts = strstr(c, "<think>");
+                rs = ts && ts < te ? ts + 7 : c;
+                while (rs < te && *rs == '\n') rs++;
+                rl = te - rs;
+                while (rl && rs[rl - 1] == '\n') rl--;
+                c = te + 8;
+            }
+            while (*c == '\n') c++;
+            sb_put(&b, "<|im_start|>assistant\n<think>\n");
+            if (rs && rl) { sb_putn(&b, rs, rl); sb_put(&b, "\n"); }
+            sb_put(&b, rs && rl ? "</think>\n\n" : "\n</think>\n\n");
+            sb_put(&b, c);
+            if (tcalls[i] && *skip_ws(tcalls[i]) == '[') {
+                const char *nx, *tc = json_arr_next(tcalls[i], &nx);
+                for (int k = 0; tc; tc = json_arr_next(nx, &nx), k++) {
+                    const char *f = json_get(tc, "function"), *v;
+                    if (!f) f = tc;
+                    char *name = (v = json_get(f, "name")) ? json_str(skip_ws(v), NULL) : strdup("");
+                    if (k || *c) sb_put(&b, "\n");
+                    sb_put(&b, "<function name=\""); sb_put(&b, name); sb_put(&b, "\">");
+                    if ((v = json_get(f, "arguments"))) {
+                        char *args = *skip_ws(v) == '"' ? json_str(skip_ws(v), NULL) : json_raw(v);
+                        if (args && *skip_ws(args) == '{') {
+                            char *key; const char *av, *it = skip_ws(args);
+                            while ((it = json_obj_next(it, &key, &av))) {
+                                char *val = *skip_ws(av) == '"' ? json_str(skip_ws(av), NULL) : json_raw(av);
+                                sb_put(&b, "<param name=\""); sb_put(&b, key); sb_put(&b, "\">");
+                                mcpm_put_value(&b, val ? val : "");
+                                sb_put(&b, "</param>");
+                                free(val); free(key);
+                            }
+                        }
+                        free(args);
+                    }
+                    sb_put(&b, "</function>");
+                    free(name);
+                }
+            }
+            sb_put(&b, "<|im_end|>\n");
+        } else if (!strcmp(r, "tool")) {
+            if (i == sys0 || strcmp(roles[i - 1], "tool")) sb_put(&b, "<|im_start|>user");
+            sb_put(&b, "\n<tool_response>\n"); sb_put(&b, contents[i]); sb_put(&b, "\n</tool_response>");
+            if (i == n - 1 || strcmp(roles[i + 1], "tool")) sb_put(&b, "<|im_end|>\n");
+        }
+    }
+    sb_put(&b, think ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return b.p;
+}
+
+// <function name="f"><param name="p">v</param>...</function>, values maybe in CDATA
+static char *parse_tool_calls_mcpm(const char *text, const char *tools, long id, size_t *content_len) {
+    static const char F0[] = "<function name=\"";
+    const char *first = strstr(text, F0);
+    *content_len = first ? (size_t)(first - text) : strlen(text);
+    if (!first) return NULL;
+    sbuf out = {0};
+    sb_put(&out, "[");
+    int k = 0;
+    for (const char *p = first; p && (p = strstr(p, F0)); ) {
+        const char *ns = p + sizeof F0 - 1, *ne = strchr(ns, '"');
+        if (!ne || ne[1] != '>') break;
+        char *name = strndup(ns, ne - ns);
+        const char *q = ne + 2;
+        sbuf args = {0};
+        sb_put(&args, "{");
+        int na = 0, closed = 0;
+        for (;;) {
+            while (*q == ' ' || *q == '\n' || *q == '\r' || *q == '\t') q++;
+            if (!strncmp(q, "</function>", 11)) { q += 11; closed = 1; break; }
+            if (strncmp(q, "<param name=\"", 13)) break;
+            const char *ps = q + 13, *pe = strchr(ps, '"');
+            if (!pe || pe[1] != '>') break;
+            const char *vs = pe + 2, *ve, *next;
+            if (!strncmp(vs, "<![CDATA[", 9)) {
+                vs += 9;
+                ve = strstr(vs, "]]>");
+                if (!ve) { ve = vs + strlen(vs); next = ve; }
+                else { next = ve + 3; if (!strncmp(next, "</param>", 8)) next += 8; }
+            } else {
+                ve = strstr(vs, "</param>");
+                if (!ve) { ve = vs + strlen(vs); next = ve; } else next = ve + 8;
+            }
+            char *pname = strndup(ps, pe - ps), *val = strndup(vs, ve - vs);
+            char *ty = tool_param_type(tools, name, pname);
+            size_t cap = strlen(pname) * 6 + 16;
+            char *pesc = malloc(cap);
+            json_escape(pname, pesc, cap);
+            if (na++) sb_put(&args, ",");
+            sb_put(&args, "\""); sb_put(&args, pesc); sb_put(&args, "\":");
+            put_arg_value(&args, val, ty);
+            free(pesc); free(ty); free(val); free(pname);
+            q = next;
+            if (!*q) break;
+        }
+        sb_put(&args, "}");
+        put_call(&out, k++, id, name, args.p);
+        free(args.p); free(name);
+        if (!closed) break;
+        p = q;
+    }
+    sb_put(&out, "]");
+    if (k == 0) { free(out.p); *content_len = strlen(text); return NULL; }
+    return out.p;
+}
+
 static char *parse_tool_calls(const char *text, const char *tools, long id, size_t *content_len) {
+    if (g_eng && g_eng->mcpm) return parse_tool_calls_mcpm(text, tools, id, content_len);
     if (g_eng && g_eng->lfm) return parse_tool_calls_lfm(text, id, content_len);
     if (g_eng && g_eng->lag) return parse_tool_calls_lag(text, tools, id, content_len);
     const char *first = strstr(text, "<tool_call>");
@@ -2442,7 +2599,7 @@ static int emit_http(const char *t, void *ud) {
     }
     if (!r->tools) { size_t n = r->acc_len - r->sent; r->sent = r->acc_len; return send_delta(r, r->acc + r->acc_len - n, n); }
     // tools on: never stream the <tool_call> markup; hold back a possible start of it
-    const char *tag = g_eng && g_eng->lfm ? "<|tool_call_start|>" : "<tool_call>";
+    const char *tag = g_eng && g_eng->mcpm ? "<function name=\"" : g_eng && g_eng->lfm ? "<|tool_call_start|>" : "<tool_call>";
     const char *tc = strstr(r->acc + r->sent, tag);
     size_t upto = tc ? (size_t)(tc - r->acc) : r->acc_len;
     if (tc) r->in_call = 1;
@@ -2602,17 +2759,23 @@ static void handle(engine *e, int fd) {
         struct expert_store *es = eng_experts(e);
         uint64_t h = 0, mi = 0, pi = 0, pu = 0;
         experts_stats(es, &h, &mi, &pi, &pu);
-        char b[1024];
+        char b[1280], pr[160] = "";
+        if (e->pf_busy && e->pf_base >= 0) {   // a prompt is being read: tokens done / total, estimated seconds left
+            const int tot = e->pf_end - e->pf_base, d0 = quarry_pf_prog - e->pf_base, d = d0 < 0 ? 0 : d0 > tot ? tot : d0;
+            const double el = now() - e->pf_t0;
+            snprintf(pr, sizeof pr, ",\"prompt\":{\"done\":%d,\"total\":%d,\"elapsed_s\":%.1f,\"eta_s\":%.0f,\"tok_s\":%.1f}",
+                     d, tot, el, d > 0 ? el * (tot - d) / d : -1.0, el > 0 ? d / el : 0.0);
+        }
         const int spec = e->q35 && e->qm.has_mtp && !getenv("QUARRY_NO_SPEC");
         const double acc = e->q35 && e->qm.spec_steps ? (double)e->qm.spec_accepted / e->qm.spec_steps : 0;
         int bl = snprintf(b, sizeof b,
             "{\"model\":\"%s\",\"arch\":\"%s\",\"n_ctx\":%d,\"ctx_used\":%d,\"cache_gb\":%.1f,"
             "\"cache_hit\":%.4f,\"ssd_gb\":%.2f,\"speculative\":%s,\"draft_accept\":%.4f,"
-            "\"vision\":%s,\"idle_s\":%.0f,\"requests\":%ld,\"last\":{\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}}",
-            e->model_name, e->lag ? "laguna" : e->lfm ? "lfm2moe" : e->q35 ? (e->qm.c.mellum ? "mellum" : "qwen35moe") : e->ink ? "inkling2" : "qwen3moe", e->n_ctx, e->n_ctx_tokens,
+            "\"vision\":%s,\"idle_s\":%.0f,\"requests\":%ld,\"last\":{\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}%s}",
+            e->model_name, e->lag ? "laguna" : e->mcpm ? "minicpm5_moe" : e->lfm ? "lfm2moe" : e->q35 ? (e->qm.c.mellum ? "mellum" : "qwen35moe") : e->ink ? "inkling2" : "qwen3moe", e->n_ctx, e->n_ctx_tokens,
             experts_cache_gb(es),
             h + mi ? (double)h / (h + mi) : 0, bytes_read(e) / 1e9, spec ? "true" : "false", acc,
-            e->mctx ? "true" : "false", now() - e->t_active, e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen);
+            e->mctx ? "true" : "false", now() - e->t_active, e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen, pr);
         int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
         send_all(fd, hdr, n);
         send_all(fd, b, bl);
@@ -2679,6 +2842,7 @@ static void handle(engine *e, int fd) {
                     || ((v = json_get(body, "enable_thinking")) && !strncmp(skip_ws(v), "false", 5));
         e->think = think;
         char *prompt = e->lag ? chat_lag(roles, contents, tcalls, nm, tools, think)
+                     : e->mcpm ? chat_mcpm(roles, contents, tcalls, nm, tools, think)
                      : e->lfm ? chat_lfm(roles, contents, tcalls, nm, tools, no_think)
                      : e->ink ? chatml(roles, contents, nm)
                      : e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcalls, nm, tools, think)
@@ -2755,12 +2919,13 @@ static void handle(engine *e, int fd) {
         }
         size_t content_len = rc.acc_len;
         char *calls = rc.tools ? parse_tool_calls(rc.acc, tools, rc.id, &content_len) : NULL;
-        if (calls && !strcmp(finish, "length") && !e->lfm) {   // Laguna writes <tool_call>...</tool_call> too
+        if (calls && !strcmp(finish, "length") && (!e->lfm || e->mcpm)) {   // Laguna writes <tool_call>...</tool_call> too
             // cut off inside a call: a half-written call must not run (write_file with half a
             // file). Report the length limit with the text instead.
+            const char *open = e->mcpm ? "<function name=\"" : "<tool_call>", *close = e->mcpm ? "</function>" : "</tool_call>";
             const char *lastc = NULL;
-            for (const char *q = rc.acc; (q = strstr(q, "<tool_call>")); q += 11) lastc = q;
-            if (lastc && !strstr(lastc, "</tool_call>")) { free(calls); calls = NULL; content_len = rc.acc_len; }
+            for (const char *q = rc.acc; (q = strstr(q, open)); q += strlen(open)) lastc = q;
+            if (lastc && !strstr(lastc, close)) { free(calls); calls = NULL; content_len = rc.acc_len; }
         }
         if (calls) finish = "tool_calls";
         if (stream) {

@@ -480,6 +480,7 @@ float *model_forward(qmodel *m, int token, int pos) {
 void (*quarry_poll)(void);
 volatile int quarry_abort;
 int quarry_pf_done;
+int quarry_pf_prog;
 double qt_pf[8];
 
 typedef struct {
@@ -634,6 +635,7 @@ static void pf_batch(qmodel *m, const int *tokens, int T, int pos0) {
         }
     for (int l = 0; l < c->n_layer; l++) {
         const qlayer *L = &m->layers[l];
+        quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
         if (quarry_poll) quarry_poll();   // the server answers the page/health/stats during long prompts
         // ---- attention ----
         t0 = qt_now();

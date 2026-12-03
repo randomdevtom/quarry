@@ -91,7 +91,7 @@ int lfm_detect(const char *path) {
     qg_file g;
     if (qg_open(&g, path)) return 0;
     const char *a = qg_get_str(&g, "general.architecture");
-    int r = a && !strcmp(a, "lfm2moe");
+    int r = a && (!strcmp(a, "lfm2moe") || !strcmp(a, "minicpm5_moe"));
     qg_close(&g);
     return r;
 }
@@ -101,9 +101,11 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
     if (qg_open(&m->g, path)) return -1;
     qg_file *g = &m->g;
     const char *arch = qg_get_str(g, "general.architecture");
-    if (!arch || strcmp(arch, "lfm2moe")) { fprintf(stderr, "lfm2: unsupported arch %s\n", arch); return -1; }
+    if (!arch || (strcmp(arch, "lfm2moe") && strcmp(arch, "minicpm5_moe"))) { fprintf(stderr, "lfm2: unsupported arch %s\n", arch); return -1; }
     lfm_cfg *c = &m->c;
-#define K(s) "lfm2moe." s
+    c->mcpm = !strcmp(arch, "minicpm5_moe");
+    char kbuf[128];
+#define K(s) (snprintf(kbuf, sizeof kbuf, "%s.%s", arch, s), kbuf)
     c->n_layer = qg_get_int(g, K("block_count"), 0);
     c->n_embd = qg_get_int(g, K("embedding_length"), 0);
     c->n_head = arr_int(g, K("attention.head_count"), 0, 0);
@@ -119,6 +121,8 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
     c->rope_base = qg_get_float(g, K("rope.freq_base"), 1e6);
     c->w_scale = qg_get_float(g, K("expert_weights_scale"), 1);
     if (c->w_scale == 0) c->w_scale = 1;
+    c->w_norm = qg_get_int(g, K("expert_weights_norm"), 1) != 0;
+    const int n_shared = c->mcpm ? qg_get_int(g, K("expert_shared_count"), 0) : 0;
     const int gating = qg_get_int(g, K("expert_gating_func"), 2);
     c->n_ctx = n_ctx;
     if (gating != 2 || c->hd % 32 || c->hd > 256 || c->n_used > 16 || c->n_expert > 256 || c->l_cache != 3 || c->n_embd % QK_K) {
@@ -128,10 +132,17 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
 
     m->tok_embd = mat(g, "token_embd.weight", 1);
     c->n_vocab = m->tok_embd.rows;
+    m->out = &m->tok_embd;
+    if (find(g, "output.weight", 0)) {
+        if (!c->mcpm) { fprintf(stderr, "lfm2: untied output layer not supported\n"); return -1; }
+        m->output = mat(g, "output.weight", 1);
+        if (m->output.rows != c->n_vocab || m->output.cols != c->n_embd) { fprintf(stderr, "lfm2: bad output layer shape\n"); return -1; }
+        m->out = &m->output;
+    }
     if (!getenv("QUARRY_EXACT_OUTPUT") && c->n_embd % 256 == 0) {
-        // 4-bit copy of the (tied) output layer: per 64 values an f32 scale and 32 bytes. It finds
+        // 4-bit copy of the output layer: per 64 values an f32 scale and 32 bytes. It finds
         // the top candidates each step; their exact logits come from the real rows.
-        const qmat *O = &m->tok_embd;
+        const qmat *O = m->out;
         const int nb = O->cols / 64;
         m->out4_rb = nb * 36;
         m->out4 = xalloc((size_t)O->rows * m->out4_rb);
@@ -159,8 +170,7 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
             free(f);
         }
     }
-    if (find(g, "output.weight", 0)) { fprintf(stderr, "lfm2: untied output layer not supported\n"); return -1; }
-    m->output_norm = f32(g, "token_embd_norm.weight");
+    m->output_norm = f32(g, c->mcpm ? "output_norm.weight" : "token_embd_norm.weight");
     m->layers = calloc(c->n_layer, sizeof(lfm_layer));
     m->attn_idx = malloc(c->n_layer * sizeof(int));
     m->conv_idx = malloc(c->n_layer * sizeof(int));
@@ -180,8 +190,13 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
             L->wk = mat(g, NM("attn_k.weight"), 1);
             L->wv = mat(g, NM("attn_v.weight"), 1);
             L->wo = mat(g, NM("attn_output.weight"), 1);
-            L->q_norm = f32(g, NM("attn_q_norm.weight"));
-            L->k_norm = f32(g, NM("attn_k_norm.weight"));
+            if (!c->mcpm) {
+                L->q_norm = f32(g, NM("attn_q_norm.weight"));
+                L->k_norm = f32(g, NM("attn_k_norm.weight"));
+            } else {
+                L->wg = mat(g, NM("attn_gate.weight"), 1);
+                if (L->wg.rows != c->n_head * c->hd) { fprintf(stderr, "lfm2: bad attn_gate shape\n"); return -1; }
+            }
             m->attn_idx[l] = m->n_attn++;
             m->conv_idx[l] = -1;
         } else {
@@ -200,6 +215,11 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
             L->gate_exps.rows /= c->n_expert;
             L->up_exps.rows /= c->n_expert;
             L->down_exps.rows /= c->n_expert;
+            if (n_shared > 0) {
+                L->sh_gate = mat(g, NM("ffn_gate_shexp.weight"), 1);
+                L->sh_up = mat(g, NM("ffn_up_shexp.weight"), 1);
+                L->sh_down = mat(g, NM("ffn_down_shexp.weight"), 1);
+            }
         } else {
             L->ffn_gate = mat(g, NM("ffn_gate.weight"), 1);
             L->ffn_up = mat(g, NM("ffn_up.weight"), 1);
@@ -455,7 +475,7 @@ static void mmf(const qmat *W, const uint8_t *base, const float *X, int ldx, int
 
 typedef struct {
     int T;
-    float *x, *xn, *big, *big2, *att, *o;   // [T][...]
+    float *x, *xn, *big, *big2, *att, *o, *o2;   // [T][...]
     float *eo;                              // [T][n_used][D] expert outputs, summed in routing order
     float *eg, *eh, *eob;                   // [T * n_used][F] expert gate / up, [T * n_used][D] down
     float *gx;                              // [T][D] inputs gathered for one expert
@@ -479,6 +499,7 @@ static scratch *scr(lfm_model *m) {
     S.big2 = xalloc((size_t)T * big * 4);
     S.att = xalloc((size_t)T * (qd > D ? qd : D) * 4);
     S.o = xalloc((size_t)T * D * 4);
+    S.o2 = xalloc((size_t)T * D * 4);
     S.eo = xalloc((size_t)T * c->n_used * D * 4);
     S.eg = xalloc((size_t)T * c->n_used * c->n_ff_exp * 4);
     S.eh = xalloc((size_t)T * c->n_used * c->n_ff_exp * 4);
@@ -546,22 +567,26 @@ static void attention(lfm_model *m, const lfm_layer *L, int ai, scratch *s, int 
     const int qd = NH * HD, kvd = NKV * HD, W = qd + 2 * kvd, gqa = NH / NKV;
     qin *q[TMAX];
     float *P = s->big;                         // [T][W]: q | k | v
+    float *G = s->big2;                        // [T][qd]: output gate (MiniCPM5)
+    const int gated = L->wg.rows > 0;
     if (mm_batched(T)) {
         mmf(&L->wq, L->wq.data, s->xn, D, T, P, W);
         mmf(&L->wk, L->wk.data, s->xn, D, T, P + qd, W);
         mmf(&L->wv, L->wv.data, s->xn, D, T, P + qd + kvd, W);
+        if (gated) mmf(&L->wg, L->wg.data, s->xn, D, T, G, qd);
     } else {
     for (int t = 0; t < T; t++) q[t] = qset_set(&s->qa, t, s->xn + (size_t)t * D, D);
-    mm_job jobs[3] = {{&L->wq, L->wq.data, P, W, L->wq.rows, q, T},
+    mm_job jobs[4] = {{&L->wq, L->wq.data, P, W, L->wq.rows, q, T},
                       {&L->wk, L->wk.data, P + qd, W, L->wk.rows, q, T},
-                      {&L->wv, L->wv.data, P + qd + kvd, W, L->wv.rows, q, T}};
-    mm_multi(jobs, 3);
+                      {&L->wv, L->wv.data, P + qd + kvd, W, L->wv.rows, q, T},
+                      {&L->wg, L->wg.data, G, qd, L->wg.rows, q, T}};
+    mm_multi(jobs, gated ? 4 : 3);
     }
     uint16_t *kc = m->kc + (size_t)ai * c->n_ctx * kvd, *vc = m->vc + (size_t)ai * c->n_ctx * kvd;
     for (int t = 0; t < T; t++) {
         float *Q = P + (size_t)t * W, *Kv = Q + qd, *V = Kv + kvd;
-        for (int h = 0; h < NH; h++) rmsnorm(Q + h * HD, Q + h * HD, L->q_norm, HD, c->eps);
-        for (int h = 0; h < NKV; h++) rmsnorm(Kv + h * HD, Kv + h * HD, L->k_norm, HD, c->eps);
+        if (L->q_norm) for (int h = 0; h < NH; h++) rmsnorm(Q + h * HD, Q + h * HD, L->q_norm, HD, c->eps);
+        if (L->k_norm) for (int h = 0; h < NKV; h++) rmsnorm(Kv + h * HD, Kv + h * HD, L->k_norm, HD, c->eps);
         rope(Q, NH, HD, pos0 + t, m->rope_inv);
         rope(Kv, NKV, HD, pos0 + t, m->rope_inv);
         f32_to_f16(kc + (size_t)(pos0 + t) * kvd, Kv, kvd);
@@ -599,32 +624,44 @@ static void attention(lfm_model *m, const lfm_layer *L, int ai, scratch *s, int 
         for (int i = 0; i < nv; i++) _mm512_storeu_ps(ot + 16 * i, _mm512_mul_ps(o[i], inv));
     }
     lfm_prof[6] += lnow() - t0;
+    if (gated) {   // attention output * sigmoid(gate), before the output projection
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < T; t++) {
+            float *a = att + (size_t)t * qd;
+            const float *g = G + (size_t)t * qd;
+            for (int i = 0; i < qd; i += 16) {
+                const __m512 sg = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_add_ps(_mm512_set1_ps(1.0f), exp_ps(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(g + i)))));
+                _mm512_storeu_ps(a + i, _mm512_mul_ps(_mm512_loadu_ps(a + i), sg));
+            }
+        }
+    }
     if (mm_batched(T)) { mmf(&L->wo, L->wo.data, att, qd, T, out, D); return; }
     for (int t = 0; t < T; t++) q[t] = qset_set(&s->qb, t, att + (size_t)t * qd, qd);
     mm1(&L->wo, out, D, q, T);
 }
 
-// dense SwiGLU FFN for T tokens: XN in, OUT [T][D]
-static void dense_ffn(lfm_model *m, const lfm_layer *L, scratch *s, int T, float *out) {
+// SwiGLU FFN for T tokens (a dense layer, or a MoE layer's shared expert): XN in, OUT [T][D]
+static void swiglu(lfm_model *m, const qmat *Wg, const qmat *Wu, const qmat *Wd, scratch *s, int T, float *out) {
     const lfm_cfg *c = &m->c;
-    const int D = c->n_embd, F = L->ffn_gate.rows;
+    const int D = c->n_embd, F = Wg->rows;
     qin *q[TMAX];
     if (mm_batched(T)) {
-        mmf(&L->ffn_gate, L->ffn_gate.data, s->xn, D, T, s->big, F);
-        mmf(&L->ffn_up, L->ffn_up.data, s->xn, D, T, s->big2, F);
+        mmf(Wg, Wg->data, s->xn, D, T, s->big, F);
+        mmf(Wu, Wu->data, s->xn, D, T, s->big2, F);
         for (int t = 0; t < T; t++) silu_mul(s->big + (size_t)t * F, s->big2 + (size_t)t * F, F);
-        mmf(&L->ffn_down, L->ffn_down.data, s->big, F, T, out, D);
+        mmf(Wd, Wd->data, s->big, F, T, out, D);
         return;
     }
     for (int t = 0; t < T; t++) q[t] = qset_set(&s->qa, t, s->xn + (size_t)t * D, D);
-    mm_job jobs[2] = {{&L->ffn_gate, L->ffn_gate.data, s->big, F, F, q, T}, {&L->ffn_up, L->ffn_up.data, s->big2, F, F, q, T}};
+    mm_job jobs[2] = {{Wg, Wg->data, s->big, F, F, q, T}, {Wu, Wu->data, s->big2, F, F, q, T}};
     mm_multi(jobs, 2);
     for (int t = 0; t < T; t++) {
         silu_mul(s->big + (size_t)t * F, s->big2 + (size_t)t * F, F);
         q[t] = qset_set(&s->qb, t, s->big + (size_t)t * F, F);
     }
-    mm1(&L->ffn_down, out, D, q, T);
+    mm1(Wd, out, D, q, T);
 }
+static void dense_ffn(lfm_model *m, const lfm_layer *L, scratch *s, int T, float *out) { swiglu(m, &L->ffn_gate, &L->ffn_up, &L->ffn_down, s, T, out); }
 
 // sigmoid router with selection bias; weights are the unbiased probabilities, normalized
 static void route(const lfm_cfg *c, const lfm_layer *L, const float *x, int K, int *sel, float *w) {
@@ -647,6 +684,7 @@ static void route(const lfm_cfg *c, const lfm_layer *L, const float *x, int K, i
         wsum += w[j];
     }
     if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    if (!c->w_norm) wsum = 1;
     for (int j = 0; j < K; j++) w[j] = w[j] / wsum * c->w_scale;
 }
 
@@ -802,6 +840,10 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
             for (int i = 0; i < D; i++) o[i] += wj * eo[i];
         }
     }
+    if (L->sh_gate.rows) {   // shared expert (MiniCPM5): every token, added to the routed sum
+        swiglu(m, &L->sh_gate, &L->sh_up, &L->sh_down, s, T, s->o2);
+        for (size_t i = 0; i < (size_t)T * D; i++) out[i] += s->o2[i];
+    }
     lfm_prof[4] += lnow() - t0;
 }
 
@@ -810,7 +852,7 @@ static void moe(lfm_model *m, int l, scratch *s, int T, float *out) {
 static void out_logits4(lfm_model *m, qin *q, float *lg) {
     const lfm_cfg *c = &m->c;
     const int D = c->n_embd, nr = c->n_vocab, nb = D / 64, rb = m->out4_rb;
-    const qmat *O = &m->tok_embd;
+    const qmat *O = m->out;
     static uint8_t *xu;
     static float *dx, *xsum;
     if (!xu) { xu = xalloc(D); dx = xalloc(D / 256 * 4 + 64); xsum = xalloc(nb * 4 + 64); }
@@ -863,6 +905,7 @@ static void forward_batch(lfm_model *m, const int *tokens, int T, int pos0, int 
     for (int t = 0; t < T; t++) dequant_row(E->type, E->data + (uint64_t)tokens[t] * E->row_bytes, s->x + (size_t)t * D, D);
     for (int l = 0; l < c->n_layer; l++) {
         const lfm_layer *L = &m->layers[l];
+        quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
         if (T > 1 && quarry_poll) quarry_poll();
         for (int t = 0; t < T; t++) rmsnorm(s->xn + (size_t)t * D, s->x + (size_t)t * D, L->attn_norm, D, c->eps);
         double t0 = lnow();
@@ -892,7 +935,7 @@ static void forward_batch(lfm_model *m, const int *tokens, int T, int pos0, int 
     rmsnorm(xn, s->x + (size_t)(T - 1) * D, m->output_norm, D, c->eps);
     qin *q[1] = {qset_set(&s->qa, 0, xn, D)};
     if (m->out4) out_logits4(m, q[0], m->logits);
-    else mm1(E, m->logits, 0, q, 1);
+    else mm1(m->out, m->logits, 0, q, 1);
     lfm_prof[5] += lnow() - t0;
 }
 

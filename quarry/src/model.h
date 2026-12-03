@@ -59,6 +59,9 @@ extern void (*quarry_poll)(void);
 // boundary, returns NULL and leaves the number of tokens now in the cache in quarry_pf_done
 extern volatile int quarry_abort;
 extern int quarry_pf_done;
+// prompt progress for /v1/stats: the position the batch being processed has reached
+// (chunk start + chunk length * layers done / layers), updated before each layer
+extern int quarry_pf_prog;
 extern double qt_pf[8];        // prefill profile: 0 attn mm, 1 attn core, 2 route, 3 experts, 4 io wait, 5 misc
 
 // expert source API (implemented in experts.c)

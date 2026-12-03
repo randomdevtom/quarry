@@ -948,6 +948,7 @@ static void forward_batch(lag_model *m, const int *tokens, int T, int pos0, int 
     for (int t = 0; t < T; t++) dequant_row(E->type, E->data + (uint64_t)tokens[t] * E->row_bytes, s->x + (size_t)t * D, D);
     for (int l = 0; l < c->n_layer; l++) {
         const lag_layer *L = &m->layers[l];
+        quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
         if (T > 1 && quarry_poll) quarry_poll();
         for (int t = 0; t < T; t++) rmsnorm(s->xn + (size_t)t * D, s->x + (size_t)t * D, L->attn_norm, D, c->eps);
         double t0 = lnow();
