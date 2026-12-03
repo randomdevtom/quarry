@@ -1,6 +1,6 @@
 # Night of 2026-12-02: Quarry + openLLinuxM
 
-Branch `night` (worktree ~/moe-engine-dev), 60+ commits on top of 99ca769 (the `lfm2moe` checkout the
+Branch `night` (worktree ~/moe-engine-dev), 59 commits on top of 99ca769 (the `lfm2moe` checkout the
 service runs). Nothing deployed; quarry.service was never stopped.
 
 ## Measured (side instance, 3GB cap, small cache, so speed numbers are relative only)
