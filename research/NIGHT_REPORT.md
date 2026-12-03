@@ -31,6 +31,18 @@ service runs). Nothing deployed; quarry.service was never stopped.
 - Compute profile per token (side run): delta-net projections ~31 ms, output head ~16 ms, attention
   ~10 ms, routed experts' math ~25 ms; all near memory bandwidth. The SSD is still the limit.
 
+## Early morning (05:00-05:40)
+- Full read of qwen35.c found a real spec/plain mismatch: past ~1024 context rows the 2-token verify's
+  attention chunked differently from plain decoding (test at position 1101: old 2/2 tokens differ, now
+  IDENTICAL; test_q35_spec covers it). Also: snapshots now keep the last hidden state (draft acceptance
+  after a cache restore; old disk-cache files are re-read once), pf_moe uninitialized handle, moe2
+  shared-expert guard, spec off for > 8 experts/token.
+- Output head reads its 64 candidate rows in parallel; prompt attention stops re-allocating tens of MB
+  per layer; residual adds parallel. Output identical to before.
+- LFM2 prompts: cached experts used in place, misses streamed (SSD 20.6GB -> 5.3GB for a 1275-token
+  prompt; 32.7s -> 27.5s with the kernel change below). Same generated text.
+- kq_matmul unpacks each row pair once for all tokens: Q4_KR 1.1-1.3x, Q6_K 1.1-1.3x, bit-identical.
+
 ## Tried and rejected
 - Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
   format change. Prototype: scratchpad only.
