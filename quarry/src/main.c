@@ -803,6 +803,9 @@ static float *eng_prefill_mm(engine *e, const char *prompt, int *toks, int *n_ou
     if (common == e->n_ctx_tokens && common > 0) { /* continue from the current state */ }
     else if (common > 0) { q35_state_load(&e->qm, e->snap); common = e->snap_pos; }
     else q35_state_reset(&e->qm);
+    // tokens from `common` on are rewritten below: snapshots taken past it no longer match them
+    if (common < e->snap_pos) e->snap_pos = 0;
+    if (common < e->snap2_pos) e->snap2_pos = 0;
     // RoPE offset at `common`: each image before it takes n_pos positions for its n tokens
     int delta = 0;
     for (int s = 0; s < nseg; s++) {
