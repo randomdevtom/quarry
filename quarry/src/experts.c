@@ -532,6 +532,10 @@ struct expert_store *experts_open(qmodel *m) {
 
 // start loading this layer's selected experts (demand) and pin them
 void experts_begin_layer(struct expert_store *s, int l, const int *sel, int k) {
+    // QUARRY_ROUTE_TRACE=file: one line per layer visit ("layer e0 e1 ..."), for cache studies
+    static FILE *trace; static int trace_init;
+    if (!trace_init) { trace_init = 1; const char *tp = getenv("QUARRY_ROUTE_TRACE"); if (tp && *tp) trace = fopen(tp, "w"); }
+    if (trace) { fprintf(trace, "%d", l); for (int j = 0; j < k; j++) fprintf(trace, " %d", sel[j]); fputc('\n', trace); fflush(trace); }
     pthread_mutex_lock(&s->mu);
     for (int j = 0; j < k; j++) {
         int key = l * s->n_expert + sel[j];
