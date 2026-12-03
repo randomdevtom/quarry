@@ -120,6 +120,13 @@ static int arr_int(qg_file *g, const char *key, int i, int def) {
     return kv && kv->type == GV_ARR && (uint64_t)i < kv->arr_n ? (int)qg_arr_int(kv, i) : def;
 }
 
+// expert parts arrive from the file as Q4_K: parts marked Q4_KR are repacked in place
+static void q35_expert_fixup(void *ud, int l, int part, uint8_t *data, uint64_t bytes) {
+    const q35_model *m = ud;
+    const qmat *P = part == 0 ? &m->layers[l].gate_exps : part == 1 ? &m->layers[l].up_exps : &m->layers[l].down_exps;
+    if (P->type == GT_Q4_KR) q4k_repack_kr(data, bytes / sizeof(block_q4_K));
+}
+
 int q35_load(q35_model *m, const char *path, int n_ctx) {
     memset(m, 0, sizeof *m);
     if (qg_open(&m->g, path)) return -1;
@@ -368,6 +375,18 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
     snprintf(packed, sizeof packed, "%s.experts", path);
     if (getenv("QUARRY_WRITE_PACKED") && experts_write_packed(&src, packed)) fprintf(stderr, "quarry: packing failed\n");
     if (getenv("QUARRY_PACKED") && access(packed, R_OK) == 0) src.packed = packed;
+    // Q4_K experts are repacked in place as they arrive (Q4_KR: one scale vector per block, the
+    // down projection ~11% faster, ~20% for the 2-token verify). Not with a GPU tier: it copies
+    // the RAM cache's bytes as Q4_K. QUARRY_NO_KR=1 turns it off.
+    if (!m->gpu && !getenv("QUARRY_NO_KR")) {
+        int any = 0;
+        for (int l = 0; l < nl; l++) {
+            qmat *P[3] = {&m->layers[l].gate_exps, &m->layers[l].up_exps, &m->layers[l].down_exps};
+            for (int p = 0; p < 3; p++)
+                if (P[p]->type == GT_Q4_K && P[p]->cols % QK_K == 0 && P[p]->cols <= 16 * QK_K) { P[p]->type = GT_Q4_KR; any = 1; }
+        }
+        if (any) { src.fixup = q35_expert_fixup; src.fixup_ud = m; }
+    }
     m->experts = experts_open_src(&src);
     free(off); free(bytes);
     m->prefetch_on = getenv("QUARRY_NO_PREFETCH") ? 0 : 1;
@@ -466,25 +485,31 @@ static inline __m512 f16x16(const uint16_t *p) { return _mm512_cvtph_ps(_mm256_l
 // quantized activations for one input vector, both layouts, made on demand
 typedef struct {
     const float *x;
-    int n, have_k, have_32;
+    int n, have_k, have_32, have_kr;
     block_q8_K *qk;
+    block_q8_K qkr[16];             // q8_K in the Q4_KR order (n <= 4096; only Q4_KR rows need it)
     act32 a;
     gq_in g;                        // other GGML types (quants.h)
 } qin;
 static void qin_init(qin *q, const float *x, int n, block_q8_K *kbuf, int8_t *qs, float *d, int32_t *s) {
-    q->x = x; q->n = n; q->have_k = q->have_32 = 0; gq_reset(&q->g, x, n);
+    q->x = x; q->n = n; q->have_k = q->have_32 = q->have_kr = 0; gq_reset(&q->g, x, n);
     q->qk = kbuf; q->a = (act32){qs, d, s};
 }
 // types with a kernel of Quarry's own here; the rest go through ggml-cpu (quants.h)
 static inline int native_type(int type) {
     switch (type) {
-    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q5_K: case GT_Q6_K: case GT_F32: case GT_F16: return 1;
+    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q4_KR: case GT_Q5_K: case GT_Q6_K: case GT_F32: case GT_F16: return 1;
     }
     return 0;
 }
 static void qin_need(qin *q, int type) {
     if (type == GT_F32 || type == GT_F16) return;   // these use the float input directly
     if (!native_type(type)) { gq_need(&q->g, type, q->qk, &q->have_k); return; }
+    if (type == GT_Q4_KR) {
+        if (!q->have_k) { quantize_row_q8_K(q->x, q->qk, q->n); q->have_k = 1; }
+        if (!q->have_kr) { q8k_permute_kr(q->qk, q->qkr, q->n); q->have_kr = 1; }
+        return;
+    }
     if (type == GT_Q8_0 || type == GT_Q5_0 || type == GT_Q4_0 || type == GT_Q4_1) {
         if (!q->have_32) { quantize_row_a32(q->x, q->a, q->n); q->have_32 = 1; }
     } else if (!q->have_k) { quantize_row_q8_K(q->x, q->qk, q->n); q->have_k = 1; }
@@ -497,6 +522,7 @@ static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
     case GT_Q4_1: return vec_dot_q4_1_a32(n, (const block_q4_1 *)row, q->a);
     case GT_Q3_K: return vec_dot_q3_K_q8_K(n, (const block_q3_K *)row, q->qk);
     case GT_Q4_K: return vec_dot_q4_K_q8_K(n, (const block_q4_K *)row, q->qk);
+    case GT_Q4_KR: return vec_dot_q4_KR_q8_KR(n, (const block_q4_K *)row, q->qkr);
     case GT_Q5_K: return vec_dot_q5_K_q8_K(n, (const block_q5_K *)row, q->qk);
     case GT_Q6_K: return vec_dot_q6_K_q8_K(n, (const block_q6_K *)row, q->qk);
     case GT_F32: {   // small matrices some quants keep unquantized (e.g. bartowski's ssm_alpha/ssm_beta)
@@ -1439,6 +1465,7 @@ static inline void row_dot2(int type, const uint8_t *row, int n, const qin *q0, 
     switch (type) {
     case GT_Q3_K: vec_dot2_q3_K_q8_K(n, (const block_q3_K *)row, q0->qk, q1->qk, r0, r1); return;
     case GT_Q4_K: vec_dot2_q4_K_q8_K(n, (const block_q4_K *)row, q0->qk, q1->qk, r0, r1); return;
+    case GT_Q4_KR: vec_dot2_q4_KR_q8_KR(n, (const block_q4_K *)row, q0->qkr, q1->qkr, r0, r1); return;
     case GT_Q5_K: vec_dot2_q5_K_q8_K(n, (const block_q5_K *)row, q0->qk, q1->qk, r0, r1); return;
     }
     *r0 = row_dot(type, row, n, q0);

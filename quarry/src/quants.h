@@ -120,6 +120,7 @@ void vec_dot2_q5_K_q8_K(int n, const block_q5_K *x, const block_q8_K *y0, const 
 void q4k_repack_kr(void *blocks, uint64_t n_blocks);
 void q8k_permute_kr(const block_q8_K *y, block_q8_K *yp, int n);
 float vec_dot_q4_KR_q8_KR(int n, const block_q4_K *x, const block_q8_K *yp);
+void vec_dot2_q4_KR_q8_KR(int n, const block_q4_K *x, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
 void dequant_row_q4_KR(const void *x, float *y, int64_t n);
 
 // exact batched matmul for Q4_KR (activations KR-permuted q8_K) and Q6_K (natural q8_K):
