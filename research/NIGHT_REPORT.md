@@ -21,6 +21,15 @@ service runs). Nothing deployed; quarry.service was never stopped.
 - Cache policy study (QUARRY_ROUTE_TRACE + research/cache_sim35.py): LRU 86.2% hits at the 5.8GB size,
   ARC 86.1%, LFU 74.9%, oracle 93.8%. LRU stays.
 - Server: CORS check also covers cancel/job answered mid-generation. Launcher port-change fix.
+- Two-layers-ahead prefetch, opt-in (QUARRY_PF_AHEAD2=4): layer l predicts layer l+2's experts 59% right
+  (l+1: 69%, no speculation). More lead time for SSD reads, more wasted reads: the A/B decides.
+- Other archs (full read of lfm2/laguna/model/inkling): qwen3moe decode sums now in routing order
+  (was SSD arrival order), shape checks instead of stack overflows, Inkling table sizing, Laguna KR
+  experts on by default (the old slowdown came from the scalar repack), model.c answers the server
+  during long prompts. Not done (no model here to test): Inkling batched prefill, LFM/Laguna
+  prefill streaming like Qwen's, shared moe_common.c for ~450 duplicated lines.
+- Compute profile per token (side run): delta-net projections ~31 ms, output head ~16 ms, attention
+  ~10 ms, routed experts' math ~25 ms; all near memory bandwidth. The SSD is still the limit.
 
 ## Tried and rejected
 - Q3_K "KR" repack (one scale vector per block): bit-exact enough, but 0.97x-1.04x speed. Not worth a
@@ -46,7 +55,8 @@ service runs). Nothing deployed; quarry.service was never stopped.
 
 ## Morning steps
 1. When nothing is using Quarry: `~/moe-engine-dev/research/ab_bench.sh /home/tom/moe-engine/quarry/build/quarry ~/moe-engine-dev/quarry/build/quarry`
-   (stops the service, runs both builds on the same prompt, restarts it).
+   (stops the service, runs old, new, new without KR, new with QUARRY_PF_AHEAD2=4; ~15 min; restarts it).
+   If ahead2 wins, add QUARRY_PF_AHEAD2=4 to ~/.config/quarry/quarry.env.
 2. If NEW is not slower: `cd ~/moe-engine && git merge night && cd quarry && make -j2`, then restart the service.
 
 ## Next candidates (not done)
