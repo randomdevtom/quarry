@@ -994,6 +994,17 @@ int quarry_rm(const char *name) {
     scan_store(&l);
     int i = name ? find_entry(&l, name) : -1;
     if (i < 0) { fprintf(stderr, "quarry: no model '%s' in the store (quarry list)\n", name ? name : ""); free(l.v); return 1; }
+    {   // a name matched by its start ("qwen" for "qwen3.6:35b") is confirmed first
+        char withtag[256];
+        snprintf(withtag, sizeof withtag, "%s:latest", name);
+        if (strcmp(l.v[i].name, name) && strcmp(l.v[i].name, withtag)) {
+            if (!isatty(0)) { fprintf(stderr, "quarry: '%s' matches %s; give the full name to remove it\n", name, l.v[i].name); free(l.v); return 1; }
+            printf("remove %s? [y/N] ", l.v[i].name);
+            fflush(stdout);
+            char ans[16] = "";
+            if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("kept\n"); free(l.v); return 1; }
+        }
+    }
     char dir[4096], p[4200];
     snprintf(dir, sizeof dir, "%s", l.v[i].path);
     *strrchr(dir, '/') = 0;
