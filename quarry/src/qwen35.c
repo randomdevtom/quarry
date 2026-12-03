@@ -7,6 +7,7 @@
 #include <math.h>
 #include <omp.h>
 #include <stdio.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -62,7 +63,12 @@ static void *kv_alloc(size_t n) {
     mkdir(dir, 0700);
     snprintf(path, sizeof path, "%s/kv-XXXXXX", dir);
     int fd = mkstemp(path);
-    if (fd < 0 || ftruncate(fd, (off_t)n)) { if (fd >= 0) close(fd); return xalloc(n); }
+    // reserve the blocks now: a sparse file on a full disk would SIGBUS on first write instead
+    if (fd < 0 || posix_fallocate(fd, 0, (off_t)n)) {
+        if (fd >= 0) { close(fd); unlink(path); }
+        fprintf(stderr, "quarry: KV file: no room in %s, using RAM\n", dir);
+        return xalloc(n);
+    }
     unlink(path);
     void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);

@@ -29,6 +29,14 @@ static void *xalloc(size_t n) {
     return p;
 }
 
+// KV cache: anonymous zero pages, committed only once written (a long n_ctx costs nothing until used)
+static void *kv_zalloc(size_t n) {
+    void *p = mmap(NULL, n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) { fprintf(stderr, "out of memory (%zu bytes)\n", n); exit(1); }
+    if (n >= (1u << 21)) madvise(p, n, MADV_HUGEPAGE);
+    return p;
+}
+
 static void read_at(qg_file *g, void *dst, uint64_t n, uint64_t off) {
     uint8_t *p = dst;
     while (n) {
@@ -233,10 +241,10 @@ int lag_load(lag_model *m, const char *path, int n_ctx) {
 #undef NM
 #undef K
     const size_t kvd = (size_t)c->n_head_kv * c->hd;
-    m->kc = xalloc((size_t)m->n_full * n_ctx * kvd * 2);
-    m->vc = xalloc((size_t)m->n_full * n_ctx * kvd * 2);
-    m->rk = xalloc((size_t)m->n_swa_l * c->ring * kvd * 2);
-    m->rv = xalloc((size_t)m->n_swa_l * c->ring * kvd * 2);
+    m->kc = kv_zalloc((size_t)m->n_full * n_ctx * kvd * 2);
+    m->vc = kv_zalloc((size_t)m->n_full * n_ctx * kvd * 2);
+    m->rk = kv_zalloc((size_t)m->n_swa_l * c->ring * kvd * 2);
+    m->rv = kv_zalloc((size_t)m->n_swa_l * c->ring * kvd * 2);
     m->logits = xalloc((size_t)c->n_vocab * 4);
     m->inv_full = xalloc(c->hd * 4);
     m->inv_swa = xalloc(c->hd * 4);

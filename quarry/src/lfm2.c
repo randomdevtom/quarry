@@ -28,6 +28,14 @@ static void *xalloc(size_t n) {
     return p;
 }
 
+// KV cache: anonymous zero pages, committed only once written (a long n_ctx costs nothing until used)
+static void *kv_zalloc(size_t n) {
+    void *p = mmap(NULL, n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) { fprintf(stderr, "out of memory (%zu bytes)\n", n); exit(1); }
+    if (n >= (1u << 21)) madvise(p, n, MADV_HUGEPAGE);
+    return p;
+}
+
 static void read_at(qg_file *g, void *dst, uint64_t n, uint64_t off) {
     uint8_t *p = dst;
     while (n) {
@@ -202,8 +210,8 @@ int lfm_load(lfm_model *m, const char *path, int n_ctx) {
 #undef K
     if (c->n_head_kv == 0 || c->n_head % c->n_head_kv) { fprintf(stderr, "lfm2: bad head counts\n"); return -1; }
     const size_t kvd = (size_t)c->n_head_kv * c->hd;
-    m->kc = xalloc((size_t)m->n_attn * n_ctx * kvd * 2);
-    m->vc = xalloc((size_t)m->n_attn * n_ctx * kvd * 2);
+    m->kc = kv_zalloc((size_t)m->n_attn * n_ctx * kvd * 2);
+    m->vc = kv_zalloc((size_t)m->n_attn * n_ctx * kvd * 2);
     m->conv = xalloc((size_t)m->n_conv * (c->l_cache - 1) * c->n_embd * 4);
     m->logits = xalloc((size_t)c->n_vocab * 4);
     m->rope_inv = xalloc(c->hd / 2 * 4);
