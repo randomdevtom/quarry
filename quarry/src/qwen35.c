@@ -144,6 +144,7 @@ static void q35_expert_fixup(void *ud, int l, int part, uint8_t *data, uint64_t 
 
 int q35_load(q35_model *m, const char *path, int n_ctx) {
     memset(m, 0, sizeof *m);
+    if (omp_get_max_threads() > 64) omp_set_num_threads(64);   // per-thread buffers below hold 64
     if (qg_open(&m->g, path)) return -1;
     qg_file *g = &m->g;
     q35_cfg *c = &m->c;
