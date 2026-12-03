@@ -94,6 +94,7 @@ int qg_open(qg_file *g, const char *path) {
     for (uint64_t k = 0; k < n_kv; k++) {
         qg_kv *kv = &g->kv[k];
         kv->key = rd_str(&r);
+        if (!kv->key) { fprintf(stderr, "gguf: bad metadata key %d (corrupt or truncated file)\n", (int)k); free(r.buf); return -1; }
         uint32_t t = 0;
         RD(&r, t);
         kv->type = t;
@@ -131,7 +132,7 @@ int qg_open(qg_file *g, const char *path) {
             else if (t == GV_F64) kv->f = *(double *)v;
             else kv->i = widen_int(t, v);
         }
-        if (!strcmp(kv->key, "general.alignment")) g->alignment = (uint32_t)kv->i;
+        if (!strcmp(kv->key, "general.alignment") && t != GV_STR && t != GV_ARR && kv->i > 0) g->alignment = (uint32_t)kv->i;
     }
 
     g->n_tensors = (int)n_tensors;
@@ -141,6 +142,7 @@ int qg_open(qg_file *g, const char *path) {
         t->name = rd_str(&r);
         uint32_t nd = 0;
         RD(&r, nd);
+        if (nd > 4 || !t->name) { fprintf(stderr, "gguf: bad tensor %d header (corrupt or unsupported file)\n", (int)j); free(r.buf); return -1; }
         t->n_dims = nd;
         for (int d = 0; d < 4; d++) t->ne[d] = 1;
         for (uint32_t d = 0; d < nd; d++) { uint64_t ne = 0; RD(&r, ne); t->ne[d] = ne; }
@@ -154,8 +156,15 @@ int qg_open(qg_file *g, const char *path) {
         t->nbytes = qg_row_bytes(ty, n);
     }
     uint64_t hdr_end = r.file_pos + r.pos;
+    if (g->alignment == 0) g->alignment = 32;   // GGUF's default; 0 would divide by zero
     g->data_offset = (hdr_end + g->alignment - 1) / g->alignment * g->alignment;
-    for (int j = 0; j < g->n_tensors; j++) g->tensors[j].offset += g->data_offset;
+    for (int j = 0; j < g->n_tensors; j++) {
+        g->tensors[j].offset += g->data_offset;
+        if (g->file_size && g->tensors[j].offset + g->tensors[j].nbytes > (uint64_t)g->file_size) {
+            fprintf(stderr, "gguf: tensor %s runs past the end of the file (incomplete download?)\n", g->tensors[j].name);
+            return -1;
+        }
+    }
     free(r.buf);
     return 0;
 }

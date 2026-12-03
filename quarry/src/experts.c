@@ -178,7 +178,19 @@ static int aio_read_fd(struct expert_store *s, int fd, uint64_t fsize, aio_conte
         cbs[k] = &cb[k];
         out[k] = dst[k] + (off[k] - a0);
     }
-    if (syscall(SYS_io_submit, ctx, n, cbs) != n) return -1;
+    long sub = syscall(SYS_io_submit, ctx, n, cbs);
+    if (sub != n) {
+        // partly accepted: those reads still write into dst, and their completions would be
+        // reaped by the next read on this thread. Collect them before the caller falls back.
+        struct io_event dump[8];
+        for (long got = 0; sub > 0 && got < sub;) {
+            long r = syscall(SYS_io_getevents, ctx, sub - got, sub - got, dump, NULL);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += r;
+        }
+        return -1;
+    }
     struct io_event ev[8];
     int got = 0;
     while (got < n) {
@@ -252,7 +264,9 @@ static void *io_worker(void *arg) {
             for (int k = 0; k < s->n_parts; k++) p[k] = mem + s->in_slot[l * s->n_parts + k];
         } else if (!use_aio || aio_read_parts(s, ctx, s->n_parts, dst, off, len, p) != 0)
             for (int k = 0; k < s->n_parts; k++) p[k] = read_direct(s, dst[k], off[k], len[k]);
-        if (getenv("QUARRY_IO_DEBUG")) {
+        static int io_debug = -1;
+        if (io_debug < 0) io_debug = getenv("QUARRY_IO_DEBUG") != NULL;
+        if (io_debug) {
             static double tsum; static uint64_t nrd, bsum;
             __atomic_fetch_add(&nrd, 1, __ATOMIC_RELAXED);
             pthread_mutex_lock(&s->mu); tsum += now_s() - t_rd; bsum += total; pthread_mutex_unlock(&s->mu);
@@ -486,6 +500,8 @@ struct expert_store *experts_open_src(const expert_src *src) {
     pthread_cond_init(&s->cv_work, NULL);
     pthread_cond_init(&s->cv_done, NULL);
     s->n_threads = getenv("QUARRY_IO_THREADS") ? atoi(getenv("QUARRY_IO_THREADS")) : 2;
+    if (s->n_threads < 1) s->n_threads = 1;
+    if (s->n_threads > 4) s->n_threads = 4;   // threads[4]
     s->pf_max = getenv("QUARRY_PF_INFLIGHT") ? atoi(getenv("QUARRY_PF_INFLIGHT")) : 2;
     for (int t = 0; t < s->n_threads; t++) pthread_create(&s->threads[t], NULL, io_worker, s);
     fprintf(stderr, "quarry: expert cache %d slots (%.2f GB, %d size classes, %.0f%% of experts), %d io threads\n",
@@ -552,6 +568,7 @@ void experts_wait_any(struct expert_store *s, int l, const int *e, int n) {
         for (int k = 0; k < n && !any; k++) {
             int i = s->map[l * s->n_expert + e[k]];
             if (i < 0) i = request(s, l * s->n_expert + e[k], 1);
+            if (i < 0) continue;   // no free slot right now: retried after the next load finishes
             any = s->slots[i].state == S_READY;
         }
         if (any) break;
@@ -568,6 +585,10 @@ void experts_get(struct expert_store *s, int l, int e, const uint8_t **gate, con
     pthread_mutex_lock(&s->mu);
     int i = s->map[key];
     if (i < 0) i = request(s, key, 1);   // not requested via begin_layer
+    while (i < 0) {   // every slot pinned or loading: wait for a load to finish, then ask again
+        pthread_cond_wait(&s->cv_done, &s->mu);
+        if ((i = s->map[key]) < 0) i = request(s, key, 1);
+    }
     if (s->slots[i].state != S_READY) {
         double t0 = now_s();
         while (s->slots[i].state != S_READY) pthread_cond_wait(&s->cv_done, &s->mu);

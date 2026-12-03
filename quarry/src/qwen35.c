@@ -545,7 +545,7 @@ static scratch *scr_init(q35_model *m, scratch *sp, int *initp) {
     s.big = xalloc(mx * 4);
     s.att = xalloc((size_t)c->n_head * c->n_ctx * 4);
     s.eg = xalloc(16 * c->n_ff * 4); s.eh = xalloc(16 * c->n_ff * 4);
-    s.eo = xalloc(16 * c->n_embd * 4); s.moe = xalloc(c->n_embd * 4);
+    s.eo = xalloc(32 * c->n_embd * 4); s.moe = xalloc(c->n_embd * 4);
     s.qk = xalloc((mx / QK_K + 16) * sizeof(block_q8_K) * 16);
     s.qk2 = xalloc((mx / QK_K + 16) * sizeof(block_q8_K) * 16);
     s.a_qs = xalloc(mx * 16); s.a_d = xalloc(mx / 32 * 4 * 16 + 64); s.a_s = xalloc(mx / 32 * 4 * 16 + 64);
@@ -1212,18 +1212,22 @@ static void moe(q35_model *m, int l, const float *xn, const float *xn_next, floa
             qin_init(&hq[j], gg, F, s->qk2 + j * nbk, s->a_qs2 + j * F, s->a_d2 + j * (F / 32 + 1), s->a_s2 + j * (F / 32 + 1));
             qin_need(&hq[j], dt);
         }
-        float *O = s->eo;
+        float *O = s->eo;   // slot k holds expert sel[k]'s output: summed in a fixed order below
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < nb * D; r++) {
             const int j = r / D, rr = r % D;
-            O[r] = row_dot(dt, dw[j] + (uint64_t)rr * drb, F, &hq[j]);
+            O[(size_t)bl[j] * D + rr] = row_dot(dt, dw[j] + (uint64_t)rr * drb, F, &hq[j]);
         }
         for (int j = 0; j < nb; j++) {
             if (!m->gpu) experts_release(m->experts, l, sel[bl[j]]);   // with a GPU: after offering it below
-            const float wj = w[bl[j]];
-            for (int i = 0; i < D; i++) out[i] += wj * O[j * D + i];
             done[bl[j]] = 1;
         }
+    }
+    // in routing order, not in the order the experts arrived from the SSD: the result no longer
+    // depends on I/O timing (the same prompt gives the same greedy output every run)
+    for (int k = 0; k < KC; k++) {
+        const float wk = w[k], *ok = s->eo + (size_t)k * D;
+        for (int i = 0; i < D; i++) out[i] += wk * ok[i];
     }
     if (m->gpu) {
         if (ng) gpu_moe_finish(m->gpu, &out);
@@ -1677,7 +1681,7 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
     const int gt = L->gate_exps.type, ut = L->up_exps.type, dt = L->down_exps.type;
     const uint64_t grb = L->gate_exps.row_bytes, urb = L->up_exps.row_bytes, drb = L->down_exps.row_bytes;
     float *outs[2] = {out0, out1};
-    int done[32] = {0};
+    int done[32] = {0}, have[2][16] = {{0}};
     for (int n_done = 0; n_done < nu;) {
         int bl[32], nb = 0;
         for (int k = 0; k < nu; k++) if (!done[k] && experts_ready(m->experts, l, U[k])) bl[nb++] = k;
@@ -1730,13 +1734,23 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
             if (a >= 0 && b >= 0) row_dot2(dt, row, F, &hq[a], &hq[b], &O[a * D + rr], &O[b * D + rr]);
             else O[j * D + rr] = row_dot(dt, row, F, &hq[j]);
         }
-        for (int j = 0; j < np; j++) {
-            const float wj = uw[pe[j]][pt[j]];
-            float *o = outs[pt[j]];
-            for (int i = 0; i < D; i++) o[i] += wj * O[j * D + i];
+        for (int j = 0; j < np; j++) {   // kept per (token, routing slot), summed in order below
+            const int t = pt[j];
+            int kk = 0;
+            while (kk < K && sel[t][kk] != U[pe[j]]) kk++;
+            if (kk == K) continue;
+            memcpy(s1->eo + (size_t)(t * K + kk) * D, O + (size_t)j * D, D * 4);
+            have[t][kk] = 1;
         }
         for (int j = 0; j < nb; j++) { if (!m->gpu) experts_release(m->experts, l, U[bl[j]]); done[bl[j]] = 1; }
     }
+    for (int t = 0; t < 2; t++)   // routing order, as in moe(): independent of SSD timing
+        for (int kk = 0; kk < K; kk++) {
+            if (!have[t][kk]) continue;
+            const float wk = w[t][kk], *ok = s1->eo + (size_t)(t * K + kk) * D;
+            float *o = outs[t];
+            for (int i = 0; i < D; i++) o[i] += wk * ok[i];
+        }
     if (m->gpu) {
         if (gpu_on) gpu_moe_finish(m->gpu, outs);
         for (int k = 0; k < nu; k++) {
