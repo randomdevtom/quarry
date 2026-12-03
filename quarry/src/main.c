@@ -2079,6 +2079,30 @@ static char *parse_tool_calls(const char *text, const char *tools, long id, size
     return out.p;
 }
 
+// several system messages at the start (opencode sends two): one system message, joined by a
+// blank line. The templates put only the first one in the system turn and dropped the rest.
+static void merge_leading_system(const char **roles, const char **contents, const char **tcalls, int *n) {
+    int k = 0;
+    while (k < *n && !strcmp(roles[k], "system")) k++;
+    if (k < 2) return;
+    size_t len = 1;
+    for (int i = 0; i < k; i++) len += strlen(contents[i]) + 2;
+    char *m = malloc(len), *w = m;
+    for (int i = 0; i < k; i++) {
+        const char *c = contents[i];
+        if (!*c) continue;
+        if (w > m) { *w++ = '\n'; *w++ = '\n'; }
+        size_t l = strlen(c); memcpy(w, c, l); w += l;
+    }
+    *w = 0;
+    for (int i = 1; i < k; i++) { free((char *)roles[i]); free((char *)contents[i]); }
+    free((char *)contents[0]);
+    contents[0] = m;
+    const int drop = k - 1;
+    for (int i = 1; i + drop < *n; i++) { roles[i] = roles[i + drop]; contents[i] = contents[i + drop]; tcalls[i] = tcalls[i + drop]; }
+    *n -= drop;
+}
+
 static void send_all(int fd, const char *b, size_t n) {
     while (n) { ssize_t w = send(fd, b, n, MSG_NOSIGNAL); if (w <= 0) return; b += w; n -= w; }
 }
@@ -2386,6 +2410,7 @@ static void handle(engine *e, int fd) {
                 if (*v == ',') v++; else break;
             }
         }
+        merge_leading_system(roles, contents, tcalls, &nm);
         const char *v;
         int max_tokens = (v = json_get(body, "max_tokens")) ? atoi(v) : 0;
         if ((v = json_get(body, "max_completion_tokens"))) max_tokens = atoi(v);
@@ -2808,7 +2833,13 @@ static int cmd_debug_tools(int argc, char **argv) {
             if (*v == ',') v++; else break;
         }
     }
-    fputs(chat_qwen(roles, contents, tcalls, nm, tools), stdout);
+    merge_leading_system(roles, contents, tcalls, &nm);
+    // QUARRY_RENDER=q35|mellum|lag: render with that template instead of Qwen3-Coder's
+    const char *rt = getenv("QUARRY_RENDER");
+    if (rt && !strcmp(rt, "q35")) fputs(chat_q35(roles, contents, tcalls, nm, tools, 0), stdout);
+    else if (rt && !strcmp(rt, "mellum")) fputs(chat_mellum(roles, contents, tcalls, nm, tools, 0), stdout);
+    else if (rt && !strcmp(rt, "lag")) fputs(chat_lag(roles, contents, tcalls, nm, tools, 0), stdout);
+    else fputs(chat_qwen(roles, contents, tcalls, nm, tools), stdout);
     return 0;
 }
 
