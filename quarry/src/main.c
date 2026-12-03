@@ -290,15 +290,14 @@ static float frand(engine *e) {
     return (e->rng >> 11) * (1.0 / 9007199254740992.0);
 }
 
-static int sample(engine *e, float *lg, float temp, float top_p) {
-    int nv = n_vocab(e);
-    int best = 0;
-    for (int i = 1; i < nv; i++) if (lg[i] > lg[best]) best = i;
-    if (temp <= 0) return best;
-    // top-p over the top 64 candidates (plenty for code/chat)
-    enum { K = 64 };
-    int idx[K] = {0};
-    float p[K];
+// the sampling candidates: the top_k (at most 64) highest logits, then min_p (drop tokens below
+// min_p times the top probability), then top_p. Shared by sample() and sample_prob(), so the
+// speculative acceptance rule uses exactly the distribution that sampling uses.
+static int g_top_k = 20;       // per request ("top_k"); Qwen's and LFM's recommended setting
+static float g_min_p = 0;      // per request ("min_p")
+enum { SAMPLE_K = 64 };
+static int sample_cands(engine *e, const float *lg, float temp, float top_p, int *idx, float *p) {
+    const int nv = n_vocab(e), K = g_top_k > 0 && g_top_k < SAMPLE_K ? g_top_k : SAMPLE_K;
     int n = 0;
     for (int i = 0; i < nv; i++) {
         if (n < K || lg[i] > lg[idx[n - 1]]) {
@@ -309,11 +308,26 @@ static int sample(engine *e, float *lg, float temp, float top_p) {
     }
     float mx = lg[idx[0]], tot = 0;
     for (int j = 0; j < n; j++) { p[j] = expf((lg[idx[j]] - mx) / temp); tot += p[j]; }
-    float cum = 0;
     int cut = n;
-    for (int j = 0; j < n; j++) { cum += p[j] / tot; if (cum >= top_p) { cut = j + 1; break; } }
-    float r = frand(e) * cum, acc = 0;
-    for (int j = 0; j < cut; j++) { acc += p[j] / tot; if (acc >= r) return idx[j]; }
+    if (g_min_p > 0) for (int j = 1; j < cut; j++) if (p[j] < g_min_p * p[0]) { cut = j; break; }   // p[0] is the max
+    float cum = 0;
+    for (int j = 0; j < cut; j++) { cum += p[j] / tot; if (cum >= top_p) { cut = j + 1; break; } }
+    float kept = 0;
+    for (int j = 0; j < cut; j++) kept += p[j];
+    for (int j = 0; j < cut; j++) p[j] /= kept;   // normalized over the kept candidates
+    return cut;
+}
+
+static int sample(engine *e, float *lg, float temp, float top_p) {
+    int nv = n_vocab(e);
+    int best = 0;
+    for (int i = 1; i < nv; i++) if (lg[i] > lg[best]) best = i;
+    if (temp <= 0) return best;
+    int idx[SAMPLE_K];
+    float p[SAMPLE_K];
+    const int cut = sample_cands(e, lg, temp, top_p, idx, p);
+    float r = frand(e), acc = 0;
+    for (int j = 0; j < cut; j++) { acc += p[j]; if (acc >= r) return idx[j]; }
     return idx[0];
 }
 
@@ -731,22 +745,10 @@ static int emit_tok(engine *e, int tok, int g, char *buf, int cap, emit_fn emit,
 
 // probability of `tok` under sample()'s distribution (temperature, top-p over the top 64)
 static float sample_prob(engine *e, const float *lg, float temp, float top_p, int tok) {
-    enum { K = 64 };
-    int idx[K], n = 0;
-    const int nv = n_vocab(e);
-    for (int i = 0; i < nv; i++) {
-        if (n < K || lg[i] > lg[idx[n - 1]]) {
-            int j = n < K ? n++ : K - 1;
-            while (j > 0 && lg[idx[j - 1]] < lg[i]) { idx[j] = idx[j - 1]; j--; }
-            idx[j] = i;
-        }
-    }
-    float p[K], tot = 0, mx = lg[idx[0]];
-    for (int j = 0; j < n; j++) { p[j] = expf((lg[idx[j]] - mx) / temp); tot += p[j]; }
-    float cum = 0;
-    int cut = n;
-    for (int j = 0; j < n; j++) { cum += p[j] / tot; if (cum >= top_p) { cut = j + 1; break; } }
-    for (int j = 0; j < cut; j++) if (idx[j] == tok) return p[j] / tot / cum;
+    int idx[SAMPLE_K];
+    float p[SAMPLE_K];
+    const int cut = sample_cands(e, lg, temp, top_p, idx, p);
+    for (int j = 0; j < cut; j++) if (idx[j] == tok) return p[j];
     return 0;
 }
 
@@ -2387,6 +2389,8 @@ static void handle(engine *e, int fd) {
         if (max_tokens <= 0) max_tokens = 4096;   // "max_tokens": null, 0 or missing: a full answer, not nothing
         float temp = (v = json_get(body, "temperature")) ? atof(v) : 0.7f;
         float top_p = (v = json_get(body, "top_p")) ? atof(v) : 0.9f;
+        g_top_k = (v = json_get(body, "top_k")) && atoi(v) > 0 ? atoi(v) : 20;
+        g_min_p = (v = json_get(body, "min_p")) ? atof(v) : 0;
         int stream = (v = json_get(body, "stream")) && !strncmp(skip_ws(v), "true", 4);
         const char *tools = json_get(body, "tools");
         if (tools && *skip_ws(tools) != '[') tools = NULL;
