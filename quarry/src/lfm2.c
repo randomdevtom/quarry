@@ -436,7 +436,7 @@ static void mm1(const qmat *W, float *Y, int ldy, qin *const *q, int T) {
 
 // ---------------- scratch ----------------
 
-enum { TMAX = 256 };
+enum { TMAX = 256, KB_ATT = 32 };
 
 // prefill: T >= this many tokens per weight use the batched int8 matmul (rows requantized
 // once per batch, VNNI over many tokens); fewer use the per-token decode kernels
@@ -610,34 +610,52 @@ static void attention(lfm_model *m, const lfm_layer *L, int ai, scratch *s, int 
     const double t0 = lnow();
     const float scale = 1.0f / sqrtf((float)HD);
     float *att = s->att;                       // [T][qd]
-    if (T > 1 && HD <= 128 && HD % 16 == 0 && gqa <= 64) {
-        // Blocked prompt attention: a task is one KV head and QB consecutive tokens, i.e.
-        // QB * gqa query rows sharing every key. Keys come in tiles of KB, converted from fp16
-        // once per tile and transposed (scores for 16 keys per FMA chain), values once per tile;
-        // an online softmax keeps a running max and sum per row.
-        enum { KB = 32, MR = 64 };
+    if (HD <= 128 && HD % 16 == 0 && gqa <= 64) {
+        // Blocked attention: a task is one KV head, a block of QB consecutive tokens (QB * gqa
+        // query rows sharing every key) and a range of keys. Keys come in tiles of KB, converted
+        // from fp16 once per tile and transposed (scores for 16 keys per FMA chain), values once
+        // per tile; a vectorized online softmax keeps a running max and sum per row. Decoding
+        // (one token, only NKV row blocks) splits the keys over the threads instead and merges.
+        enum { MR = 64 };
         const int QB = MR / gqa > 0 ? MR / gqa : 1, nqb = (T + QB - 1) / QB, nv = HD / 16;
+        const int span = pos0 + T;                                  // keys the last token sees
+        const int nth = omp_get_max_threads();
+        int nsplit = 1;
+        if (NKV * nqb < 2 * nth) {   // too few row blocks for the threads: split the keys too
+            nsplit = (2 * nth + NKV * nqb - 1) / (NKV * nqb);
+            const int mins = (span + 255) / 256;                     // at least 256 keys per part
+            if (nsplit > mins) nsplit = mins;
+            if (nsplit < 1) nsplit = 1;
+        }
+        const int klen = (span + nsplit - 1) / nsplit;
+        // per task: partial max, sum and output for its rows (merged after when nsplit > 1)
+        static float *part;
+        static size_t part_cap;
+        const size_t need = nsplit > 1 ? (size_t)NKV * nqb * nsplit * MR * (HD + 2) : 0;
+        if (need > part_cap) { free(part); part = xalloc(need * 4); part_cap = need; }
         #pragma omp parallel
         {
-            float Kt[128 * KB] __attribute__((aligned(64)));   // [HD][KB]
-            float Vb[KB * 128] __attribute__((aligned(64)));   // [KB][HD]
-            float O[MR * 128] __attribute__((aligned(64))), mx[MR], sm[MR], sc[KB] __attribute__((aligned(64)));
+            float Kt[128 * KB_ATT] __attribute__((aligned(64)));   // [HD][KB]
+            float Vb[KB_ATT * 128] __attribute__((aligned(64)));   // [KB][HD]
+            float O[MR * 128] __attribute__((aligned(64))), mx[MR], sm[MR], pv[KB_ATT] __attribute__((aligned(64)));
+            const __m512 vscale = _mm512_set1_ps(scale), ninf = _mm512_set1_ps(-INFINITY);
             #pragma omp for schedule(dynamic, 1)
-            for (int task = 0; task < NKV * nqb; task++) {
-                const int g = task % NKV, qb = nqb - 1 - task / NKV;   // longest rows first
+            for (int task = 0; task < NKV * nqb * nsplit; task++) {
+                const int sp = task % nsplit, rest = task / nsplit, g = rest % NKV, qb = nqb - 1 - rest / NKV;   // longest rows first
                 const int t0q = qb * QB, t1q = t0q + QB < T ? t0q + QB : T, nr = (t1q - t0q) * gqa;
                 for (int i = 0; i < nr; i++) { mx[i] = -INFINITY; sm[i] = 0; }
                 memset(O, 0, sizeof(float) * nr * HD);
-                const int pl = pos0 + t1q - 1;   // last query position
-                for (int rb = 0; rb <= pl; rb += KB) {
-                    const int nk = pl + 1 - rb < KB ? pl + 1 - rb : KB;
+                const int pl = pos0 + t1q - 1;   // last query position of the block
+                const int klo = sp * klen, khi = (sp + 1) * klen - 1 < pl ? (sp + 1) * klen - 1 : pl;
+                for (int rb = klo; rb <= khi; rb += KB_ATT) {
+                    const int nk = khi + 1 - rb < KB_ATT ? khi + 1 - rb : KB_ATT;
                     for (int j = 0; j < nk; j++) {
                         const uint16_t *k = kc + (size_t)(rb + j) * kvd + g * HD, *v = vc + (size_t)(rb + j) * kvd + g * HD;
                         float kf[128] __attribute__((aligned(64)));
                         for (int i = 0; i < HD; i += 16) { _mm512_store_ps(kf + i, f16x16(k + i)); _mm512_store_ps(Vb + j * HD + i, f16x16(v + i)); }
-                        for (int d = 0; d < HD; d++) Kt[d * KB + j] = kf[d];
+                        for (int d = 0; d < HD; d++) Kt[d * KB_ATT + j] = kf[d];
                     }
-                    for (int j = nk; j < KB; j++) for (int d = 0; d < HD; d++) Kt[d * KB + j] = 0;
+                    for (int j = nk; j < KB_ATT; j++) for (int d = 0; d < HD; d++) Kt[d * KB_ATT + j] = 0;
                     for (int i = 0; i < nr; i++) {
                         const int t = t0q + i / gqa, h = g * gqa + i % gqa, pos = pos0 + t;
                         if (rb > pos) continue;   // the whole tile is in this row's future
@@ -645,35 +663,73 @@ static void attention(lfm_model *m, const lfm_layer *L, int ai, scratch *s, int 
                         __m512 s0 = _mm512_setzero_ps(), s1 = s0;
                         for (int d = 0; d < HD; d++) {
                             const __m512 qd_ = _mm512_set1_ps(Q[d]);
-                            s0 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB), s0);
-                            s1 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB + 16), s1);
+                            s0 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB_ATT), s0);
+                            s1 = _mm512_fmadd_ps(qd_, _mm512_load_ps(Kt + d * KB_ATT + 16), s1);
                         }
-                        _mm512_store_ps(sc, _mm512_mul_ps(s0, _mm512_set1_ps(scale)));
-                        _mm512_store_ps(sc + 16, _mm512_mul_ps(s1, _mm512_set1_ps(scale)));
                         const int lim = pos - rb + 1 < nk ? pos - rb + 1 : nk;   // keys up to this position
-                        float m = mx[i];
-                        for (int j = 0; j < lim; j++) if (sc[j] > m) m = sc[j];
+                        const __mmask16 k0 = lim >= 16 ? 0xffff : (__mmask16)((1u << lim) - 1);
+                        const __mmask16 k1 = lim >= 32 ? 0xffff : lim <= 16 ? 0 : (__mmask16)((1u << (lim - 16)) - 1);
+                        s0 = _mm512_mask_mul_ps(ninf, k0, s0, vscale);
+                        s1 = _mm512_mask_mul_ps(ninf, k1, s1, vscale);
+                        float m = _mm512_reduce_max_ps(_mm512_max_ps(s0, s1));
+                        if (mx[i] > m) m = mx[i];
                         const float cf = expf(mx[i] - m);   // rescale what was accumulated so far
+                        const __m512 vm = _mm512_set1_ps(m);
+                        const __m512 p0 = _mm512_maskz_mov_ps(k0, exp_ps(_mm512_sub_ps(s0, vm)));
+                        const __m512 p1 = _mm512_maskz_mov_ps(k1, exp_ps(_mm512_sub_ps(s1, vm)));
+                        _mm512_store_ps(pv, p0);
+                        _mm512_store_ps(pv + 16, p1);
                         float *o = O + (size_t)i * HD;
                         __m512 acc[8];
                         for (int q = 0; q < nv; q++) acc[q] = _mm512_mul_ps(_mm512_load_ps(o + 16 * q), _mm512_set1_ps(cf));
-                        float ps = 0;
                         for (int j = 0; j < lim; j++) {
-                            const float pj = expf(sc[j] - m);
-                            ps += pj;
-                            const __m512 a = _mm512_set1_ps(pj);
+                            const __m512 a = _mm512_set1_ps(pv[j]);
                             for (int q = 0; q < nv; q++) acc[q] = _mm512_fmadd_ps(a, _mm512_load_ps(Vb + j * HD + 16 * q), acc[q]);
                         }
                         for (int q = 0; q < nv; q++) _mm512_store_ps(o + 16 * q, acc[q]);
-                        sm[i] = sm[i] * cf + ps;
+                        sm[i] = sm[i] * cf + _mm512_reduce_add_ps(_mm512_add_ps(p0, p1));
                         mx[i] = m;
                     }
+                }
+                if (nsplit > 1) {   // keep the partial result; merged below
+                    float *pp = part + (size_t)task * MR * (HD + 2);
+                    for (int i = 0; i < nr; i++) {
+                        pp[i * (HD + 2)] = mx[i]; pp[i * (HD + 2) + 1] = sm[i];
+                        memcpy(pp + i * (HD + 2) + 2, O + (size_t)i * HD, HD * 4);
+                    }
+                    continue;
                 }
                 for (int i = 0; i < nr; i++) {
                     const int t = t0q + i / gqa, h = g * gqa + i % gqa;
                     const __m512 f = _mm512_set1_ps(1.0f / sm[i]);
                     float *ot = att + (size_t)t * qd + h * HD;
                     for (int q = 0; q < nv; q++) _mm512_storeu_ps(ot + 16 * q, _mm512_mul_ps(_mm512_load_ps(O + (size_t)i * HD + 16 * q), f));
+                }
+            }
+            if (nsplit > 1) {
+                #pragma omp for schedule(static)
+                for (int rt = 0; rt < NKV * nqb * MR; rt++) {   // merge the key ranges, in order
+                    const int rest = rt / MR, i = rt % MR, g = rest % NKV, qb = nqb - 1 - rest / NKV;
+                    const int t0q = qb * QB, t1q = t0q + QB < T ? t0q + QB : T, nr = (t1q - t0q) * gqa;
+                    if (i >= nr) continue;
+                    float M = -INFINITY;
+                    for (int sp = 0; sp < nsplit; sp++) {
+                        const float *pp = part + ((size_t)rest * nsplit + sp) * MR * (HD + 2) + i * (HD + 2);
+                        if (pp[1] > 0 && pp[0] > M) M = pp[0];
+                    }
+                    __m512 acc[8];
+                    for (int q = 0; q < nv; q++) acc[q] = _mm512_setzero_ps();
+                    float S = 0;
+                    for (int sp = 0; sp < nsplit; sp++) {
+                        const float *pp = part + ((size_t)rest * nsplit + sp) * MR * (HD + 2) + i * (HD + 2);
+                        if (!(pp[1] > 0)) continue;   // no key of this range is visible to the row
+                        const float f = expf(pp[0] - M);
+                        S += pp[1] * f;
+                        for (int q = 0; q < nv; q++) acc[q] = _mm512_fmadd_ps(_mm512_set1_ps(f), _mm512_loadu_ps(pp + 2 + 16 * q), acc[q]);
+                    }
+                    const int t = t0q + i / gqa, h = g * gqa + i % gqa;
+                    float *ot = att + (size_t)t * qd + h * HD;
+                    for (int q = 0; q < nv; q++) _mm512_storeu_ps(ot + 16 * q, _mm512_mul_ps(acc[q], _mm512_set1_ps(1.0f / S)));
                 }
             }
         }
