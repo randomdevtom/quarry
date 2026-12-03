@@ -222,6 +222,14 @@ Options:
 - `QUARRY_PF_T`: prompt chunk size (default 2048). Bigger chunks read the experts from the SSD
   fewer times per prompt and use more RAM (~170MB per 1024 tokens).
 - `-c N`: context length (default 4096). Memory is only used as the context fills.
+- `QUARRY_CORS=*`: let web pages from any site call the API. By default a browser may call it
+  only from this machine or from the host that served the chat page; other clients (opencode,
+  scripts) send no `Origin` and are not affected.
+- `QUARRY_NO_KR=1`: keep Q4_K weights as stored (they are reordered to Q4_KR for faster dots).
+- `QUARRY_PF_MIN_TOKENS` (Qwen3.5/3.6, default 24): prompts shorter than this run token by token,
+  which reads fewer experts from the SSD than a batch.
+- `QUARRY_PF_AHEAD2=N` (Qwen3.5/3.6, off by default): also prefetch the N likeliest experts two
+  layers ahead.
 - `--skip 0.1` (Inkling, lossy): skip an expert that isn't in RAM when it has under 10%
   of the routing weight.
 - `--effort 0..0.99` (Inkling): thinking effort, default 0.2.
