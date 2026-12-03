@@ -76,6 +76,12 @@ int main(void) {
                 dequant_row(GT_Q4_KR, wkr + r * rb, b, n);
                 if (memcmp(a, b, sizeof a)) { printf("FAIL Q4_KR dequant round trip, row %d\n", r); fails++; }
                 check("Q4_KR", vec_dot_q4_KR_q8_KR(n, (const block_q4_K *)(wkr + r * rb), xp), ref[r][0], mag[r][0]);
+                {   // the 2-token kernel must give exactly the single kernel's results
+                    float s0 = vec_dot_q4_KR_q8_KR(n, (const block_q4_K *)(wkr + r * rb), xp);
+                    float s1 = vec_dot_q4_KR_q8_KR(n, (const block_q4_K *)(wkr + r * rb), xp + nb), d0, d1;
+                    vec_dot2_q4_KR_q8_KR(n, (const block_q4_K *)(wkr + r * rb), xp, xp + nb, &d0, &d1);
+                    if (memcmp(&s0, &d0, 4) || memcmp(&s1, &d1, 4)) { printf("FAIL Q4_KR dot2 differs from dot, row %d\n", r); fails++; }
+                }
             }
             kt = GT_Q4_KR;
             kw = wkr;
