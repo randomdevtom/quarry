@@ -2383,9 +2383,9 @@ static int send_delta_field(req_ctx *r, const char *field, const char *t0, size_
     char *esc = malloc(cap), *msg = malloc(cap + 256);
     json_escape(tmp, esc, cap);
     int len = sprintf(msg,
-                      "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\","
+                      "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\",\"created\":%ld,"
                       "\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"%s\"},\"finish_reason\":null}]}\n\n",
-                      r->id, field, esc);
+                      r->id, r->id / 1000, field, esc);
     // the whole frame or nothing more: after a short send the stream would carry half an event
     int bad = r->broken;
     for (int o = 0; !bad && o < len;) {
@@ -2763,18 +2763,18 @@ static void handle(engine *e, int fd) {
                 size_t cl = strlen(calls) + 512;
                 char *m = malloc(cl);
                 int n = snprintf(m, cl,
-                                 "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\","
+                                 "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\",\"created\":%ld,"
                                  "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":%s},\"finish_reason\":null}]}\n\n",
-                                 rc.id, calls);
+                                 rc.id, rc.id / 1000, calls);
                 send_all(fd, m, n);
                 free(m);
             }
             char end[512];
             int n = snprintf(end, sizeof end,
-                             "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\","
+                             "data: {\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion.chunk\",\"model\":\"quarry\",\"created\":%ld,"
                              "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                              "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}\n\ndata: [DONE]\n\n",
-                             rc.id, finish, st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens);
+                             rc.id, rc.id / 1000, finish, st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens);
             send_all(fd, end, n);
         } else {
             char *ctext = strndup(rc.acc, content_len);
@@ -2789,11 +2789,11 @@ static void handle(engine *e, int fd) {
                 free(re);
             }
             int bl = sprintf(resp,
-                             "{\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion\",\"model\":\"quarry\","
+                             "{\"id\":\"chatcmpl-%ld\",\"object\":\"chat.completion\",\"model\":\"quarry\",\"created\":%ld,"
                              "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"%s%s%s},"
                              "\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,"
                              "\"total_tokens\":%d}}",
-                             rc.id, esc, resc, calls ? ",\"tool_calls\":" : "", calls ? calls : "", finish,
+                             rc.id, rc.id / 1000, esc, resc, calls ? ",\"tool_calls\":" : "", calls ? calls : "", finish,
                              st.prompt_tokens, st.gen_tokens, st.prompt_tokens + st.gen_tokens);
             int n = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", cors, bl);
             send_all(fd, hdr, n);
