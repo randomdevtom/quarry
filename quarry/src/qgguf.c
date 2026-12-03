@@ -44,8 +44,9 @@ static int rd_bytes(rd_t *r, void *dst, size_t n) {
 
 static char *rd_str(rd_t *r) {
     uint64_t n;
-    if (RD(r, n)) return NULL;
+    if (RD(r, n) || n > (1u << 22)) return NULL;   // longer than the read buffer: corrupt
     char *s = malloc(n + 1);
+    if (!s) return NULL;
     if (rd_bytes(r, s, n)) { free(s); return NULL; }
     s[n] = 0;
     return s;
@@ -72,62 +73,71 @@ static int64_t widen_int(int t, const void *p) {
     }
 }
 
+// a corrupt or hostile header: every count and size is checked against the file before use
+#define BAD(...) do { fprintf(stderr, "gguf: " __VA_ARGS__); fputc('\n', stderr); goto fail; } while (0)
 int qg_open(qg_file *g, const char *path) {
     memset(g, 0, sizeof *g);
     g->fd = open(path, O_RDONLY);
     if (g->fd < 0) { perror(path); return -1; }
     struct stat st;
-    fstat(g->fd, &st);
+    if (fstat(g->fd, &st)) { perror(path); close(g->fd); g->fd = -1; return -1; }
     g->file_size = st.st_size;
+    const uint64_t fsz = (uint64_t)st.st_size;
 
     rd_t r = {g->fd, malloc(1 << 22), 0, 0, 0};
     uint32_t magic = 0, version = 0;
     uint64_t n_tensors = 0, n_kv = 0;
-    if (RD(&r, magic) || magic != 0x46554747) { fprintf(stderr, "not a GGUF file\n"); return -1; }
-    if (RD(&r, version) || version != 3) { fprintf(stderr, "unsupported GGUF version %u\n", version); return -1; }
-    RD(&r, n_tensors);
-    RD(&r, n_kv);
+    if (!r.buf) BAD("out of memory");
+    if (RD(&r, magic) || magic != 0x46554747) BAD("not a GGUF file");
+    if (RD(&r, version) || version != 3) BAD("unsupported GGUF version %u", version);
+    if (RD(&r, n_tensors) || RD(&r, n_kv)) BAD("truncated header");
+    // each metadata entry takes >= 12 bytes, each tensor entry >= 24: more than the file holds is corrupt
+    if (n_kv > fsz / 12 || n_tensors > fsz / 24 || n_kv > 0x7fffffff || n_tensors > 0x7fffffff) BAD("bad counts (corrupt file)");
     g->n_kv = (int)n_kv;
-    g->kv = calloc(n_kv, sizeof(qg_kv));
+    g->kv = calloc(n_kv ? n_kv : 1, sizeof(qg_kv));
+    if (!g->kv) BAD("out of memory");
     g->alignment = 32;
 
     for (uint64_t k = 0; k < n_kv; k++) {
         qg_kv *kv = &g->kv[k];
         kv->key = rd_str(&r);
-        if (!kv->key) { fprintf(stderr, "gguf: bad metadata key %d (corrupt or truncated file)\n", (int)k); free(r.buf); return -1; }
+        if (!kv->key) BAD("bad metadata key %d (corrupt or truncated file)", (int)k);
         uint32_t t = 0;
-        RD(&r, t);
+        if (RD(&r, t)) BAD("truncated metadata");
         kv->type = t;
         if (t == GV_STR) {
-            kv->s = rd_str(&r);
+            if (!(kv->s = rd_str(&r))) BAD("bad string in %s", kv->key);
         } else if (t == GV_ARR) {
             uint32_t at = 0;
             uint64_t an = 0;
-            RD(&r, at);
-            RD(&r, an);
+            if (RD(&r, at) || RD(&r, an)) BAD("truncated metadata");
             kv->arr_type = at;
             kv->arr_n = an;
             if (at == GV_STR) {
-                char **ss = malloc(an * sizeof(char *));
-                for (uint64_t j = 0; j < an; j++) ss[j] = rd_str(&r);
+                if (an > fsz / 8) BAD("bad array length in %s", kv->key);   // each string has an 8-byte length
+                char **ss = calloc(an ? an : 1, sizeof(char *));
+                if (!ss) BAD("out of memory");
                 kv->arr = ss;
+                for (uint64_t j = 0; j < an; j++) if (!(ss[j] = rd_str(&r))) BAD("bad string in %s", kv->key);
             } else {
                 size_t es = vtype_size(at);
+                if (!es || an > fsz / es) BAD("bad array in %s", kv->key);   // unknown/nested type, or longer than the file
                 kv->arr = malloc(an * es + 1);
+                if (!kv->arr) BAD("out of memory");
                 // arrays can be large (token types, merges are strings): read in chunks
                 uint8_t *dst = kv->arr;
                 uint64_t left = an * es;
                 while (left) {
                     size_t chunk = left > (1 << 20) ? (1 << 20) : left;
-                    if (rd_bytes(&r, dst, chunk)) return -1;
+                    if (rd_bytes(&r, dst, chunk)) BAD("truncated array in %s", kv->key);
                     dst += chunk;
                     left -= chunk;
                 }
             }
         } else {
-            uint8_t v[8];
+            uint8_t v[8] = {0};
             size_t es = vtype_size(t);
-            rd_bytes(&r, v, es);
+            if (!es || rd_bytes(&r, v, es)) BAD("bad value type %u for %s", t, kv->key);
             if (t == GV_F32) kv->f = *(float *)v;
             else if (t == GV_F64) kv->f = *(double *)v;
             else kv->i = widen_int(t, v);
@@ -136,41 +146,51 @@ int qg_open(qg_file *g, const char *path) {
     }
 
     g->n_tensors = (int)n_tensors;
-    g->tensors = calloc(n_tensors, sizeof(qg_tensor));
+    g->tensors = calloc(n_tensors ? n_tensors : 1, sizeof(qg_tensor));
+    if (!g->tensors) BAD("out of memory");
     for (uint64_t j = 0; j < n_tensors; j++) {
         qg_tensor *t = &g->tensors[j];
         t->name = rd_str(&r);
         uint32_t nd = 0;
-        RD(&r, nd);
-        if (nd > 4 || !t->name) { fprintf(stderr, "gguf: bad tensor %d header (corrupt or unsupported file)\n", (int)j); free(r.buf); return -1; }
+        if (!t->name || RD(&r, nd) || nd > 4) BAD("bad tensor %d header (corrupt or unsupported file)", (int)j);
         t->n_dims = nd;
         for (int d = 0; d < 4; d++) t->ne[d] = 1;
-        for (uint32_t d = 0; d < nd; d++) { uint64_t ne = 0; RD(&r, ne); t->ne[d] = ne; }
+        uint64_t n = 1;
+        for (uint32_t d = 0; d < nd; d++) {
+            uint64_t ne = 0;
+            if (RD(&r, ne) || ne == 0 || ne > (1ull << 40) || __builtin_mul_overflow(n, ne, &n)) BAD("bad shape for tensor %s", t->name);
+            t->ne[d] = (int64_t)ne;
+        }
         uint32_t ty = 0;
         uint64_t off = 0;
-        RD(&r, ty);
-        RD(&r, off);
+        if (RD(&r, ty) || RD(&r, off)) BAD("truncated tensor header");
         t->type = ty;
         t->offset = off;  // relative for now
-        int64_t n = t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3];
-        t->nbytes = qg_row_bytes(ty, n);
+        if (n > fsz * 8) BAD("tensor %s is larger than the file", t->name);   // no type stores < 1 bit per value
+        t->nbytes = qg_row_bytes(ty, (int64_t)n);
     }
     uint64_t hdr_end = r.file_pos + r.pos;
     if (g->alignment == 0) g->alignment = 32;   // GGUF's default; 0 would divide by zero
     g->data_offset = (hdr_end + g->alignment - 1) / g->alignment * g->alignment;
     for (int j = 0; j < g->n_tensors; j++) {
+        const uint64_t rel = g->tensors[j].offset;
+        if (rel > fsz || g->data_offset > fsz - rel) BAD("tensor %s runs past the end of the file (incomplete download?)", g->tensors[j].name);
         g->tensors[j].offset += g->data_offset;
-        if (g->file_size && g->tensors[j].offset + g->tensors[j].nbytes > (uint64_t)g->file_size) {
-            fprintf(stderr, "gguf: tensor %s runs past the end of the file (incomplete download?)\n", g->tensors[j].name);
-            return -1;
-        }
+        if (g->tensors[j].nbytes > fsz - g->tensors[j].offset)
+            BAD("tensor %s runs past the end of the file (incomplete download?)", g->tensors[j].name);
     }
     free(r.buf);
     return 0;
+fail:
+    free(r.buf);
+    close(g->fd);
+    g->fd = -1;
+    return -1;
 }
+#undef BAD
 
 void qg_close(qg_file *g) {
-    if (g->fd > 0) close(g->fd);
+    if (g->fd >= 0) close(g->fd);
     // metadata intentionally leaked at exit (process-lifetime object)
 }
 
