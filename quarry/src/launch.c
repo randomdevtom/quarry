@@ -38,7 +38,7 @@
 #define R_ "\x1b[31m"
 #define N_ "\x1b[0m"
 
-static const char *ARCHS[] = {"qwen35moe", "qwen3moe", "mellum", "lfm2moe", "laguna", "inkling2_loop", NULL};
+static const char *ARCHS[] = {"qwen35moe", "qwen3moe", "mellum", "lfm2moe", "minicpm5_moe", "laguna", "inkling2_loop", NULL};
 
 int quarry_arch_ok(const char *a) {
     for (int i = 0; a && ARCHS[i]; i++)

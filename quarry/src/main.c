@@ -3035,7 +3035,7 @@ static void usage(void) {
             "  quarry update [--force]   pull the latest version, rebuild, restart the service when idle\n"
             "  quarry uninstall          remove the service, settings and Quarry itself (models stay)\n"
             "  models: Qwen3.5/3.6 MoE (qwen35moe), Mellum 2 (mellum), Qwen3 MoE (qwen3moe), LFM2 MoE (lfm2moe),\n"
-            "          Laguna (laguna), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
+            "          MiniCPM5 MoE (minicpm5_moe), Laguna (laguna), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
             "  quants: all GGUF types (Q2_K..Q8_0, IQ1_S..IQ4_XS, TQ1_0/TQ2_0, MXFP4, F16/BF16, ...);\n"
             "          Q3_K..Q6_K, Q4_0/Q4_1/Q5_0/Q8_0 have Quarry's own kernels, the rest use ggml-cpu's\n"
             "  QUARRY_MODEL_DIRS=dir1:dir2   more folders with GGUF files for the menu and quarry list\n"
