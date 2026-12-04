@@ -508,6 +508,19 @@ static void scan_files(mlist *l, int all) {
     add_dir_list(dirs, &nd, getenv("QUARRY_MODEL_DIRS"));
     char list[8192];
     if (conf_get("QUARRY_MODEL_DIRS", list, sizeof list)) add_dir_list(dirs, &nd, list);
+    // one level of subfolders too (a model downloaded into its own folder, e.g. ~/models/Qwen4-35B-A3B)
+    for (int k = 0, top = nd; k < top; k++) {
+        DIR *d = opendir(dirs[k]);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char sp[4400]; struct stat sb;
+            snprintf(sp, sizeof sp, "%s/%s", dirs[k], de->d_name);
+            if (stat(sp, &sb) == 0 && S_ISDIR(sb.st_mode) && strlen(sp) < 4096) add_dir(dirs, &nd, sp);
+        }
+        closedir(d);
+    }
     for (int k = 0; k < nd; k++) {
         DIR *d = opendir(dirs[k]);
         if (!d) continue;
