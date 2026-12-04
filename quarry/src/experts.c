@@ -357,8 +357,10 @@ static void slot_layout(const expert_src *src, uint64_t *in_slot, uint64_t *lsiz
     for (int l = 0; l < src->n_layer; l++) {
         uint64_t o = 0;
         for (int k = 0; k < src->n_parts; k++) {
-            in_slot[l * src->n_parts + k] = o;
-            o += (src->bytes[l * src->n_parts + k] + 2 * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
+            const int i = l * src->n_parts + k;
+            const uint64_t need = src->room && src->room[i] > src->bytes[i] ? src->room[i] : src->bytes[i];
+            in_slot[i] = o;
+            o += (need + 2 * ALIGN + ALIGN - 1) / ALIGN * ALIGN;
         }
         lsize[l] = o;
     }

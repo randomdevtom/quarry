@@ -76,6 +76,8 @@ typedef struct {
     // optional: called by the I/O thread on each part after it is read (e.g. an in-place repack)
     void (*fixup)(void *ud, int layer, int part, uint8_t *data, uint64_t bytes);
     void *fixup_ud;
+    // optional: bytes a part needs in its slot when the fixup makes it bigger ([layer * n_parts + part])
+    const uint64_t *room;
     // for sizing the RAM cache automatically (QUARRY_CACHE_GB unset): expert bytes already held
     // elsewhere (VRAM), and RAM the model will still need besides the cache (e.g. KV at full context)
     uint64_t elsewhere, reserve;

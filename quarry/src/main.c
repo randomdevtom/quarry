@@ -255,55 +255,83 @@ static int is_eog(engine *e, int tok) { return llama_vocab_is_eog(e->vocab, tok)
 // text often gives different tokens than the ones generated (BPE can split a string several
 // ways). Then the prompt no longer matches the cache, and the whole reply (thousands of tokens
 // after a big file write) is read again. Keeping the cached tokens avoids that.
-static int tokenize_reuse(engine *e, const char *prompt, int *out, int cap) {
-    const int nc = e->n_ctx_tokens;
-    if (nc > 0 && nc < cap && !getenv("QUARRY_NO_REUSE")) {
-        const size_t plen = strlen(prompt);
-        size_t off = 0;
-        char buf[256];
-        int i = 0;
-        // Whitespace may differ: the client's history renders a tool call from its parsed
-        // arguments ("<parameter=path>\nfile\n") while the model may have written it without
-        // the newlines. Spaces and newlines are skipped on either side; anything else must match.
-        for (; i < nc; i++) {
-            if (e->ctx_tokens[i] < 0) break;
-            const int k = llama_token_to_piece(e->vocab, e->ctx_tokens[i], buf, sizeof buf, 0, true);
-            if (k < 0) break;
-            size_t o = off;
-            int j = 0, ok = 1;
-            while (j < k) {
-                const char c = buf[j];
-                if (o < plen && prompt[o] == c) { o++; j++; continue; }
-                if (c == '\n' || c == ' ') { j++; continue; }                          // only in the cache
-                if (o < plen && (prompt[o] == '\n' || prompt[o] == ' ')) { o++; continue; }   // only in the prompt
-                ok = 0; break;
-            }
-            if (!ok) break;
-            off = o;
+typedef struct { uint32_t magic, ver; uint64_t model; int32_t n_tok, rope_delta, n_attn, kvd; uint64_t state_bytes; } pc_hdr;
+static const char *pc_dir(void);
+static int pc_tokens(const char *fp, int *buf, int cap, pc_hdr *h);
+// how many of the tokens ct[0..nc) the prompt text starts with; *off = prompt bytes they cover.
+// Whitespace may differ: the client's history renders a tool call from its parsed arguments
+// ("<parameter=path>\nfile\n") while the model may have written it without the newlines. Spaces
+// and newlines are skipped on either side, and so is a <tool_call>/</tool_call> wrapper the
+// prompt has but the model left out; anything else must match.
+static int text_match(engine *e, const int *ct, int nc, const char *prompt, size_t plen, size_t *offp) {
+    size_t off = 0;
+    char buf[256];
+    int i = 0;
+    for (; i < nc; i++) {
+        if (ct[i] < 0) break;
+        const int k = llama_token_to_piece(e->vocab, ct[i], buf, sizeof buf, 0, true);
+        if (k < 0) break;
+        size_t o = off;
+        int j = 0, ok = 1;
+        while (j < k) {
+            const char c = buf[j];
+            if (o < plen && prompt[o] == c) { o++; j++; continue; }
+            if (c == '\n' || c == ' ') { j++; continue; }                          // only in the cache
+            if (o < plen && (prompt[o] == '\n' || prompt[o] == ' ')) { o++; continue; }   // only in the prompt
+            if (!strncmp(prompt + o, "<tool_call>", 11)) { o += 11; continue; }
+            if (!strncmp(prompt + o, "</tool_call>", 12)) { o += 12; continue; }
+            ok = 0; break;
         }
+        if (!ok) break;
+        off = o;
+    }
+    *offp = off;
+    return i;
+}
+
+// Tokenize a prompt, reusing the cached tokens when the prompt text starts with their text.
+// A reply the model generated comes back as history in the next request, and re-tokenizing its
+// text often gives different tokens than the ones generated (BPE can split a string several
+// ways). Then the prompt no longer matches the cache, and the whole reply (thousands of tokens
+// after a big file write) is read again. Keeping the cached tokens avoids that. The tokens of a
+// conversation saved on disk (another request came in between) are tried too.
+static int tokenize_reuse(engine *e, const char *prompt, int *out, int cap) {
+    if (getenv("QUARRY_NO_REUSE")) return tokenize(e, prompt, out, cap);
+    const size_t plen = strlen(prompt);
+    const int *best = NULL; int best_n = 0; size_t best_off = 0;
+    const int nc = e->n_ctx_tokens;
+    if (nc > 0 && nc < cap) {
+        size_t off;
+        const int i = text_match(e, e->ctx_tokens, nc, prompt, plen, &off);
         if (getenv("QUARRY_PREFIX_DEBUG"))
             fprintf(stderr, "[reuse: %d of %d cached tokens match the prompt text (%zu of %zu bytes)]\n", i, nc, off, plen);
-        // QUARRY_REUSE_DUMP=file: where the prompt text and the cached tokens part (for debugging)
-        const char *dump = getenv("QUARRY_REUSE_DUMP");
-        if (dump && *dump && i < nc) {
-            FILE *df = fopen(dump, "a");
-            if (df) {
-                fprintf(df, "=== mismatch at token %d of %d, byte %zu\n--- prompt:\n", i, nc, off);
-                const size_t from = off > 300 ? off - 300 : 0;
-                fwrite(prompt + from, 1, (off + 300 < plen ? off + 300 : plen) - from, df);
-                fprintf(df, "\n--- cached (from the mismatch):\n");
-                for (int k = i; k < nc && k < i + 60; k++) {
-                    const int pl = llama_token_to_piece(e->vocab, e->ctx_tokens[k], buf, sizeof buf, 0, true);
-                    if (pl > 0) fwrite(buf, 1, pl, df);
-                }
-                fprintf(df, "\n");
-                fclose(df);
+        if (i == nc && off < plen) { best = e->ctx_tokens; best_n = nc; best_off = off; }
+    }
+    static int *db; static int db_cap;
+    const char *dir = e->q35 ? pc_dir() : NULL;
+    DIR *dd = dir ? opendir(dir) : NULL;
+    if (dd) {
+        if (db_cap < cap) { db_cap = cap; db = realloc(db, sizeof(int) * db_cap); }
+        static int *tb; static int tb_cap;
+        if (tb_cap < cap) { tb_cap = cap; tb = realloc(tb, sizeof(int) * tb_cap); }
+        struct dirent *de;
+        while ((de = readdir(dd))) {
+            size_t L = strlen(de->d_name);
+            if (L < 5 || strcmp(de->d_name + L - 4, ".qpc")) continue;
+            char fp[1600]; pc_hdr h;
+            snprintf(fp, sizeof fp, "%s/%s", dir, de->d_name);
+            const int n = pc_tokens(fp, tb, cap - 1, &h);
+            if (n <= best_n || h.model != e->model_id) continue;
+            size_t off;
+            if (text_match(e, tb, n, prompt, plen, &off) == n && off < plen) {
+                memcpy(db, tb, sizeof(int) * n); best = db; best_n = n; best_off = off;
             }
         }
-        if (i == nc && off < plen) {
-            const int m = tokenize(e, prompt + off, out + nc, cap - nc);
-            if (m > 0) { memcpy(out, e->ctx_tokens, sizeof(int) * nc); return nc + m; }
-        }
+        closedir(dd);
+    }
+    if (best) {
+        const int m = tokenize(e, prompt + best_off, out + best_n, cap - best_n);
+        if (m > 0) { memmove(out, best, sizeof(int) * best_n); return best_n + m; }
     }
     return tokenize(e, prompt, out, cap);
 }
@@ -395,7 +423,14 @@ static int sys_end(engine *e, const int *toks, int n) {
     }
     int k = 0;
     while (k < n && toks[k] != e->t_im_start) k++;   // the first one (after a BOS, if any)
-    for (int i = k + 1; i < n - 1; i++) if (toks[i] == e->t_im_start) return i;
+    for (int i = k + 1; i < n - 1; i++)
+        if (toks[i] == e->t_im_start) {
+            // Qwen4: the first turn only states the reasoning effort; a system message from the
+            // client is the second turn, so the cut goes after that one
+            if (e->q35 && e->qm.c.q4 && i + 1 < n && k + 1 < n && toks[i + 1] == toks[k + 1])
+                for (int j = i + 1; j < n - 1; j++) if (toks[j] == e->t_im_start) return j;
+            return i;
+        }
     return -1;
 }
 
@@ -410,7 +445,6 @@ static void st_reset(engine *e) { if (e->lag) lag_state_reset(&e->gm); else lfm_
 // between meant reading it all again (600-7000 tokens, 25 s to minutes). Each system-prompt
 // prefix is saved here: recurrent state + the attention KV of its rows. A new prompt that starts
 // with a saved prefix loads it (~0.1 s) and only reads its own messages.
-typedef struct { uint32_t magic, ver; uint64_t model; int32_t n_tok, rope_delta, n_attn, kvd; uint64_t state_bytes; } pc_hdr;
 enum { PC_MAGIC = 0x51504331, PC_VER = 1, PC_KEEP = 24 };
 // total size of the saved prefixes (QUARRY_PREFIX_MB, default 3000)
 static long long pc_budget(void) { const char *v = getenv("QUARRY_PREFIX_MB"); return (v ? atoll(v) : 3000) << 20; }
@@ -440,12 +474,37 @@ static uint64_t pc_hash(uint64_t model, const int *t, int n) {
 }
 static int pc_kvd(engine *e) { return e->qm.c.n_head_kv * e->qm.c.hd; }
 
-static void pc_save_state(engine *e, const int *toks, int n, const void *state) {
+// pin: a system prompt (with its tool list). Pinned saves are never dropped for space: every new
+// chat of that client starts from one, so it stays instant. The newest PC_PINS are kept.
+enum { PC_PINS = 12 };
+static void pc_save_state_(engine *e, const int *toks, int n, const void *state, int pin);
+static void pc_save_state(engine *e, const int *toks, int n, const void *state) { pc_save_state_(e, toks, n, state, 0); }
+// record "<model id> <model file name>" once per model, so /v1/prefix can name the saves
+static void pc_note_model(engine *e, const char *dir) {
+    static int done;
+    if (done || !e->model_name[0]) return;
+    done = 1;
+    char fp[1200], line[600], id[32];
+    snprintf(fp, sizeof fp, "%s/models.txt", dir);
+    snprintf(id, sizeof id, "%016llx", (unsigned long long)e->model_id);
+    FILE *f = fopen(fp, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, id, 16)) { fclose(f); return; }
+        fclose(f);
+    }
+    if ((f = fopen(fp, "a"))) { fprintf(f, "%s %s\n", id, e->model_name); fclose(f); }
+}
+static void pc_save_state_(engine *e, const int *toks, int n, const void *state, int pin) {
     const char *dir = pc_dir();
     if (!dir || n < 64 || e->qm.rope_delta != 0) return;
+    pc_note_model(e, dir);
     char path[1200], tmp[1300];
-    snprintf(path, sizeof path, "%s/%016llx.qpc", dir, (unsigned long long)pc_hash(e->model_id, toks, n));
+    snprintf(path, sizeof path, "%s/%016llx%s.qpc", dir, (unsigned long long)pc_hash(e->model_id, toks, n), pin ? ".pin" : "");
     if (access(path, F_OK) == 0) { utime(path, NULL); return; }
+    if (pin) {   // already saved unpinned: just rename it
+        char old[1200]; snprintf(old, sizeof old, "%s/%016llx.qpc", dir, (unsigned long long)pc_hash(e->model_id, toks, n));
+        if (rename(old, path) == 0) { utime(path, NULL); return; }
+    }
     snprintf(tmp, sizeof tmp, "%s.tmp%d", path, (int)getpid());
     FILE *f = fopen(tmp, "wb");
     if (!f) return;
@@ -463,6 +522,9 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
     // stop reading before them)
     if (ok && m->mtp_fill)
         ok = fwrite(m->mtp_kc, 2, (size_t)n * kvd, f) == (size_t)n * kvd && fwrite(m->mtp_vc, 2, (size_t)n * kvd, f) == (size_t)n * kvd;
+    // Qwen4: the QSA indexer keys of every attention layer
+    for (int a = 0; ok && m->ik && a < m->n_attn; a++)
+        ok = fwrite(m->ik + (size_t)a * m->c.n_ctx * m->c.idx_hd, 2, (size_t)n * m->c.idx_hd, f) == (size_t)n * m->c.idx_hd;
     if (fclose(f) || !ok || rename(tmp, path)) { unlink(tmp); return; }
     // drop older saves of this same conversation (a prefix of it, longer than a system prompt:
     // those stay, they start new chats), then keep the newest files within the size budget
@@ -470,6 +532,7 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
     if (!dd) return;
     const int se = sys_end(e, toks, n);
     static char names[256][300]; time_t mt[256]; long long sz[256]; int nn = 0;
+    static char pnames[64][300]; time_t pmt[64]; int np = 0;
     static int *tb; static int tb_cap;
     if (tb_cap < n) { tb_cap = n; tb = realloc(tb, sizeof(int) * tb_cap); }
     struct dirent *de;
@@ -483,10 +546,19 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
         const int on = pc_tokens(fp, tb, n, &oh);
         // (the save that ends exactly at this conversation's system prompt stays: system prompts
         // with a tool list are 1-7K tokens, and the next chat starts from it)
-        if (on >= 1024 && on < n && on != se && !memcmp(tb, toks, sizeof(int) * on)) { unlink(fp); continue; }
+        const int pinned = strstr(de->d_name, ".pin.qpc") != NULL;
+        if (!pinned && on >= 1024 && on < n && on != se && !memcmp(tb, toks, sizeof(int) * on)) { unlink(fp); continue; }
+        if (pinned) { if (np < 64) { snprintf(pnames[np], sizeof pnames[np], "%s", de->d_name); pmt[np++] = sb.st_mtime; } continue; }
         snprintf(names[nn], sizeof names[nn], "%s", de->d_name); mt[nn] = sb.st_mtime; sz[nn++] = sb.st_size;
     }
     closedir(dd);
+    while (np > PC_PINS) {   // too many pinned system prompts: drop the least recently used
+        int o = 0;
+        for (int i = 1; i < np; i++) if (pmt[i] < pmt[o]) o = i;
+        char fp[1600]; snprintf(fp, sizeof fp, "%s/%s", dir, pnames[o]);
+        if (strcmp(fp, path)) unlink(fp);
+        memcpy(pnames[o], pnames[np - 1], sizeof pnames[o]); pmt[o] = pmt[np - 1]; np--;
+    }
     long long total = 0;
     for (int i = 0; i < nn; i++) total += sz[i];
     while (nn > 1 && (nn > PC_KEEP || total > pc_budget())) {
@@ -500,7 +572,7 @@ static void pc_save_state(engine *e, const int *toks, int n, const void *state) 
     fprintf(stderr, "[prefix cache: saved %d tokens]\n", n);
 }
 
-static void pc_save(engine *e, const int *toks, int n) { pc_save_state(e, toks, n, e->snap2); }
+static void pc_save(engine *e, const int *toks, int n) { pc_save_state_(e, toks, n, e->snap2, 1); }
 
 static int pc_tokens(const char *fp, int *buf, int cap, pc_hdr *h) {
     FILE *f = fopen(fp, "rb");
@@ -534,6 +606,10 @@ static int pc_load(engine *e, const int *toks, int n, int at_least) {
     }
     if (ok && m->mtp_fill && fread(m->mtp_kc, 2, (size_t)h.n_tok * kvd, f) == (size_t)h.n_tok * kvd)
         (void)!fread(m->mtp_vc, 2, (size_t)h.n_tok * kvd, f);   // missing in older files: drafts just start colder
+    for (int a = 0; ok && m->ik && a < m->n_attn; a++)
+        ok = fread(m->ik + (size_t)a * m->c.n_ctx * m->c.idx_hd, 2, (size_t)h.n_tok * m->c.idx_hd, f) == (size_t)h.n_tok * m->c.idx_hd;
+    if (ok && m->rpos)   // saved prefixes have no image rows: position = row
+        for (int i = 0; i < h.n_tok; i++) m->rpos[3 * i] = m->rpos[3 * i + 1] = m->rpos[3 * i + 2] = i;
     fclose(f);
     if (!ok) { unlink(best); return 0; }
     utime(best, NULL);
@@ -668,6 +744,13 @@ static float *eng_prefill_(engine *e, const int *toks, int n) {
         // the delta-net state can't be rewound: continue from the current end, or from the
         // snapshot taken at the end of the last prompt, or start over
         if (!(common == e->n_ctx_tokens && common > 0)) {
+            // another conversation replaces a long one: save the long one first (state after its
+            // last reply included), so going back to it doesn't read it all again
+            if (e->n_ctx_tokens >= 1024 && common < e->n_ctx_tokens / 2 && e->qm.rope_delta == 0) {
+                static void *live; if (!live) live = malloc(q35_state_bytes(&e->qm));
+                q35_state_save(&e->qm, live);
+                pc_save_state(e, e->ctx_tokens, e->n_ctx_tokens, live);
+            }
             // the best in-memory snapshot, unless the disk has a longer saved prefix (another
             // conversation came in between, or Quarry restarted)
             const int mem = e->snap_pos > 0 && common >= e->snap_pos ? e->snap_pos : e->snap2_pos > 0 && common >= e->snap2_pos ? e->snap2_pos : 0;
@@ -721,6 +804,9 @@ static float *eng_prefill_(engine *e, const int *toks, int n) {
 // snapshot, so if the user then changes what they typed, only their message is read again; if
 // they only add to it, the real request continues from the end. Returns the tokens now cached.
 static int eng_prefill_partial(engine *e, const char *text, size_t ustart) {
+    // a chat with images: the typed text has no image rows, so reading it would overwrite the
+    // cached images and the real request (which has them) would read everything again
+    for (int i = 0; i < e->n_ctx_tokens; i++) if (e->ctx_tokens[i] < 0) return e->n_ctx_tokens;
     int *toks = malloc(sizeof(int) * e->n_ctx), *ut = malloc(sizeof(int) * e->n_ctx);
     const int n = tokenize_reuse(e, text, toks, e->n_ctx);
     char *pre = strndup(text, ustart);
@@ -842,19 +928,47 @@ static float *eng_prefill_mm(engine *e, const char *prompt, int *toks, int *n_ou
     if (rc) { mtmd_input_chunks_free(ch); *err = "[image processing failed]"; return NULL; }
     // flatten: token ids, and where each image chunk sits
     const size_t nc = mtmd_input_chunks_size(ch);
-    int n = 0, seg_start[MAX_IMGS * 2], seg_chunk[MAX_IMGS * 2], nseg = 0;
+    int n = 0, seg_start[MAX_IMGS * 2], seg_chunk[MAX_IMGS * 2], nseg = 0, follow = 1;
     for (size_t i = 0; i < nc; i++) {
         const mtmd_input_chunk *c = mtmd_input_chunks_get(ch, i);
         size_t k = mtmd_input_chunk_get_n_tokens(c);
         if (n + (int)k >= e->n_ctx - 8) { mtmd_input_chunks_free(ch); *err = "[prompt too long]"; return NULL; }
         if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
             const llama_token *tk = mtmd_input_chunk_get_tokens_text(c, &k);
-            for (size_t j = 0; j < k; j++) toks[n++] = tk[j];
+            // while the prompt still follows the cache, reuse the cached tokens for this text
+            // (same text, possibly split differently); the rest is the chunk's own tokens
+            int used = 0;
+            if (follow && n < e->n_ctx_tokens) {
+                struct { char *p; size_t n, cap; } tx = {0}; char pb[256];
+                for (size_t j = 0; j < k; j++) {
+                    const int pl = llama_token_to_piece(e->vocab, tk[j], pb, sizeof pb, 0, true);
+                    if (pl <= 0) continue;
+                    if (tx.n + pl + 1 > tx.cap) { tx.cap = (tx.n + pl + 1) * 2; tx.p = realloc(tx.p, tx.cap); }
+                    memcpy(tx.p + tx.n, pb, pl); tx.n += pl; tx.p[tx.n] = 0;
+                }
+                size_t off = 0;
+                const int m = tx.p ? text_match(e, e->ctx_tokens + n, e->n_ctx_tokens - n, tx.p, tx.n, &off) : 0;
+                if (tx.p && m > 0 && off == tx.n) {   // the whole chunk is cached text
+                    if (n + m >= e->n_ctx - 8) { free(tx.p); mtmd_input_chunks_free(ch); *err = "[prompt too long]"; return NULL; }
+                    memcpy(toks + n, e->ctx_tokens + n, sizeof(int) * m); n += m; used = 1;
+                } else if (tx.p && m > 0) {   // partly: cached tokens, then the rest tokenized here
+                    memcpy(toks + n, e->ctx_tokens + n, sizeof(int) * m);
+                    const int r = tokenize(e, tx.p + off, toks + n + m, e->n_ctx - 8 - n - m);
+                    if (r >= 0) { n += m + r; used = 1; }
+                    follow = 0;
+                } else follow = 0;
+                free(tx.p);
+            }
+            if (!used) {
+                if (n + (int)k >= e->n_ctx - 8) { mtmd_input_chunks_free(ch); *err = "[prompt too long]"; return NULL; }
+                for (size_t j = 0; j < k; j++) toks[n++] = tk[j];
+            }
         } else {
             const char *id = mtmd_input_chunk_get_id(c);
             uint32_t h = 2166136261u;
             for (const char *p = id ? id : ""; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
             for (size_t j = 0; j < k; j++) toks[n + j] = -1 - (int)(h & 0x3fffffff);
+            if (follow && !(n < e->n_ctx_tokens && e->ctx_tokens[n] == toks[n])) follow = 0;
             if (nseg < MAX_IMGS * 2) { seg_start[nseg] = n; seg_chunk[nseg++] = (int)i; }
             n += (int)k;
         }
@@ -867,10 +981,19 @@ static float *eng_prefill_mm(engine *e, const char *prompt, int *toks, int *n_ou
         const int k = (int)mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(ch, seg_chunk[s]));
         if (common > seg_start[s] && common < seg_start[s] + k) common = seg_start[s];
     }
-    if (!(common == e->n_ctx_tokens && common > 0) && !(e->snap_pos > 0 && common >= e->snap_pos)) common = 0;
     if (common == e->n_ctx_tokens && common > 0) { /* continue from the current state */ }
-    else if (common > 0) { q35_state_load(&e->qm, e->snap); common = e->snap_pos; }
-    else q35_state_reset(&e->qm);
+    else {
+        // the best snapshot at or before `common` (they never sit inside an image: snap is cut
+        // at a turn start, snap2 at the end of the system prompt), or a longer saved prefix on disk
+        const int mem = e->snap_pos > 0 && common >= e->snap_pos ? e->snap_pos : e->snap2_pos > 0 && common >= e->snap2_pos ? e->snap2_pos : 0;
+        int disk = 0;
+        { int fi = n; for (int i = 0; i < n; i++) if (toks[i] < 0) { fi = i; break; }   // saved prefixes are text only
+          if (fi > mem) disk = pc_load(e, toks, fi, mem); }
+        if (disk > 0) common = disk;
+        else if (mem && mem == e->snap_pos) { q35_state_load(&e->qm, e->snap); common = e->snap_pos; }
+        else if (mem) { q35_state_load(&e->qm, e->snap2); common = e->snap2_pos; }
+        else { q35_state_reset(&e->qm); common = 0; }
+    }
     // tokens from `common` on are rewritten below: snapshots taken past it no longer match them
     if (common < e->snap_pos) e->snap_pos = 0;
     if (common < e->snap2_pos) e->snap2_pos = 0;
@@ -1004,6 +1127,7 @@ static void eng_generate(engine *e, const char *prompt, int max_tokens, float te
         if (use_spec && g < max_tokens && pos + 2 < e->n_ctx) {
             e->spec_idle = 0;
             const int d = q35_draft(&e->qm, tok, pos);
+            if (getenv("QUARRY_DRAFT_DEBUG")) { char a[64], b2[64]; int na = llama_token_to_piece(e->vocab, tok, a, 63, 0, 1), nb = llama_token_to_piece(e->vocab, d, b2, 63, 0, 1); a[na > 0 ? na : 0] = 0; b2[nb > 0 ? nb : 0] = 0; fprintf(stderr, "[tok '%s' draft '%s']\n", a, b2); }
             q35_forward2(&e->qm, tok, d, pos);
             float *l0 = e->qm.logits2[0], *l1 = e->qm.logits2[1];
             int acc;
@@ -1051,6 +1175,7 @@ static void eng_save_prompt_state(engine *e) {
 }
 
 static char *chat_q35(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
+static char *chat_q4(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 static char *chat_lag(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 static char *chat_mellum(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
 static char *chat_mcpm(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think);
@@ -1128,6 +1253,7 @@ static int cmd_run(engine *e, const char *prompt, int n, float temp) {
         const char *tcnull[64] = {0};
         e->think = e->think_default;
         char *p = e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcnull, nm, NULL, e->think)
+                : e->q35 && e->qm.c.q4 ? chat_q4(roles, contents, tcnull, nm, NULL, e->think)
                 : e->q35 ? chat_q35(roles, contents, tcnull, nm, NULL, e->think)
                 : e->lag ? chat_lag(roles, contents, tcnull, nm, NULL, e->think)
                 : e->mcpm ? chat_mcpm(roles, contents, tcnull, nm, NULL, e->think) : chatml(roles, contents, nm);
@@ -1155,6 +1281,7 @@ static int cmd_run(engine *e, const char *prompt, int n, float temp) {
                                 (unsigned long long)e->qm.spec_steps, 100.0 * e->qm.spec_accepted / e->qm.spec_steps, e->qm.draft_seconds);
             if (e->q35) fprintf(stderr, " | prediction %.0f%% | delta-net %.1fs attn %.1fs route %.1fs experts %.1fs shared %.1fs output %.1fs (delta-net proj %.1fs, conv+recur %.1fs)",
                                 100.0 * e->qm.pred_correct / (e->qm.pred_total + 1e-9), q35_prof[0], q35_prof[1], q35_prof[2], q35_prof[3], q35_prof[4], q35_prof[5], q35_prof[6], q35_prof[7]);
+            { extern double q4_prof[4]; if (e->q35 && e->qm.c.q4) fprintf(stderr, " | q4: hc %.2fs ple %.2fs moe %.2fs", q4_prof[0], q4_prof[1], q4_prof[2]); }
             if (e->q35 && e->qm.sp_full) fprintf(stderr, " | sparse attn: %.1f%% of rows, summarize %.2fs score %.2fs pick %.2fs",
                                 100.0 * e->qm.sp_rows / e->qm.sp_full, q35_sp[0], q35_sp[1], q35_sp[2]);
             if (e->q35 && e->qm.gpu) { char gb[256]; gpu_stats(e->qm.gpu, gb, sizeof gb); fprintf(stderr, " | %s", gb); }
@@ -1612,6 +1739,88 @@ static char *chat_q35(const char **roles, const char **contents, const char **tc
         }
     }
     sb_put(&b, think ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return b.p;
+}
+
+
+// Qwen4 chat template (as in the GGUF): a first system turn stating the reasoning effort (and the
+// tool list), then the messages as they are; replies as <think>reasoning</think>content with tool
+// calls right after; tool results in their own "tool" turns. Thinking on: effort high, else off.
+static char *chat_q4(const char **roles, const char **contents, const char **tcalls, int n, const char *tools, int think) {
+    sbuf b = {0};
+    int has_tools = tools && *skip_ws(tools) == '[' && *skip_ws(skip_ws(tools) + 1) != ']';
+    sb_put(&b, think ? "<|im_start|>system\nReasoning effort is set to high." : "<|im_start|>system\nReasoning effort is set to off.");
+    if (has_tools) {
+        sb_put(&b, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        const char *nx, *t = json_arr_next(tools, &nx);
+        for (; t; t = json_arr_next(nx, &nx)) {
+            char *raw = json_raw(t);
+            if (json_get(t, "function") && !json_get(t, "type")) {   // {"function": ...} without a type
+                const char *f = json_get(t, "function");
+                char *fr = json_raw(f);
+                sb_put(&b, "{\"type\": \"function\", \"function\": "); sb_put(&b, fr); sb_put(&b, "}");
+                free(fr);
+            } else if (!json_get(t, "function")) {   // a bare function schema
+                sb_put(&b, "{\"type\": \"function\", \"function\": "); sb_put(&b, raw); sb_put(&b, "}");
+            } else sb_put(&b, raw);
+            sb_put(&b, "\n");
+            free(raw);
+        }
+        sb_put(&b, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    sb_put(&b, "<|im_end|>\n");
+    for (int i = 0; i < n; i++) {
+        const char *r = roles[i];
+        if (!strcmp(r, "system") || !strcmp(r, "developer") || !strcmp(r, "user")) {
+            sb_put(&b, !strcmp(r, "user") ? "<|im_start|>user\n" : "<|im_start|>system\n");
+            sb_put(&b, contents[i]); sb_put(&b, "<|im_end|>\n");
+        } else if (!strcmp(r, "assistant")) {
+            // reasoning sent back inside the content (<think>...</think>), trimmed like the template
+            const char *c = contents[i], *te = strstr(c, "</think>");
+            sbuf rs = {0};
+            if (te) {
+                const char *ts = strstr(c, "<think>");
+                const char *a = ts && ts < te ? ts + 7 : c;
+                char *tmp = strndup(a, te - a);
+                put_trimmed(&rs, tmp);
+                free(tmp);
+                c = te + 8;
+            }
+            sbuf ct = {0}; put_trimmed(&ct, c);
+            sb_put(&b, "<|im_start|>assistant\n<think>");
+            if (rs.n) sb_put(&b, rs.p);
+            sb_put(&b, "</think>");
+            if (ct.n) sb_put(&b, ct.p);
+            if (tcalls[i] && *skip_ws(tcalls[i]) == '[') {
+                const char *nx, *tc = json_arr_next(tcalls[i], &nx);
+                for (; tc; tc = json_arr_next(nx, &nx)) {
+                    const char *f = json_get(tc, "function"), *v;
+                    if (!f) f = tc;
+                    char *name = (v = json_get(f, "name")) ? json_str(skip_ws(v), NULL) : strdup("");
+                    sb_put(&b, "<tool_call>\n<function="); sb_put(&b, name); sb_put(&b, ">\n");
+                    if ((v = json_get(f, "arguments"))) {
+                        char *args = *skip_ws(v) == '"' ? json_str(skip_ws(v), NULL) : json_raw(v);
+                        if (*skip_ws(args) == '{') {
+                            char *key; const char *av, *it = skip_ws(args);
+                            while ((it = json_obj_next(it, &key, &av))) {
+                                char *val = *skip_ws(av) == '"' ? json_str(skip_ws(av), NULL) : json_raw(av);
+                                sb_put(&b, "<parameter="); sb_put(&b, key); sb_put(&b, ">\n"); sb_put(&b, val); sb_put(&b, "\n</parameter>\n");
+                                free(val); free(key);
+                            }
+                        }
+                        free(args);
+                    }
+                    sb_put(&b, "</function>\n</tool_call>");
+                    free(name);
+                }
+            }
+            sb_put(&b, "<|im_end|>\n");
+            free(rs.p); free(ct.p);
+        } else if (!strcmp(r, "tool")) {
+            sb_put(&b, "<|im_start|>tool\n"); sb_put(&b, contents[i]); sb_put(&b, "\n<|im_end|>\n");
+        }
+    }
+    sb_put(&b, think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
     return b.p;
 }
 
@@ -2291,7 +2500,28 @@ static char *parse_tool_calls_mcpm(const char *text, const char *tools, long id,
     return out.p;
 }
 
+static char *parse_tool_calls_(const char *text, const char *tools, long id, size_t *content_len);
+// Qwen4 sometimes writes "<function=name>...</function>" without the <tool_call> wrapper: parse it
+// as if wrapped (only when no wrapped call exists, so a <function= inside a value isn't split)
 static char *parse_tool_calls(const char *text, const char *tools, long id, size_t *content_len) {
+    if (g_eng && !g_eng->mcpm && !g_eng->lfm && !g_eng->lag && !strstr(text, "<tool_call>")) {
+        const char *f = strstr(text, "<function=");
+        if (f) {
+            size_t pre = f - text;
+            sbuf w = {0};
+            sb_put(&w, text);
+            w.p[pre] = 0; w.n = pre;
+            sb_put(&w, "<tool_call>\n"); sb_put(&w, f);
+            char *r = parse_tool_calls_(w.p, tools, id, content_len);
+            free(w.p);
+            if (r) *content_len = pre;
+            else *content_len = strlen(text);
+            return r;
+        }
+    }
+    return parse_tool_calls_(text, tools, id, content_len);
+}
+static char *parse_tool_calls_(const char *text, const char *tools, long id, size_t *content_len) {
     if (g_eng && g_eng->mcpm) return parse_tool_calls_mcpm(text, tools, id, content_len);
     if (g_eng && g_eng->lfm) return parse_tool_calls_lfm(text, id, content_len);
     if (g_eng && g_eng->lag) return parse_tool_calls_lag(text, tools, id, content_len);
@@ -2608,12 +2838,22 @@ static int emit_http(const char *t, void *ud) {
     if (!r->tools) { size_t n = r->acc_len - r->sent; r->sent = r->acc_len; return send_delta(r, r->acc + r->acc_len - n, n); }
     // tools on: never stream the <tool_call> markup; hold back a possible start of it
     const char *tag = g_eng && g_eng->mcpm ? "<function name=\"" : g_eng && g_eng->lfm ? "<|tool_call_start|>" : "<tool_call>";
+    // ChatML models: an unwrapped "<function=" starts a call too (see parse_tool_calls)
+    const char *tag2 = g_eng && !g_eng->mcpm && !g_eng->lfm && !g_eng->lag ? "<function=" : NULL;
     const char *tc = strstr(r->acc + r->sent, tag);
+    if (tag2) { const char *t2 = strstr(r->acc + r->sent, tag2); if (t2 && (!tc || t2 < tc)) tc = t2; }
     size_t upto = tc ? (size_t)(tc - r->acc) : r->acc_len;
     if (tc) r->in_call = 1;
     else {
-        for (size_t k = strlen(tag) - 1; k > 0; k--)
-            if (r->acc_len - r->sent >= k && !strncmp(r->acc + r->acc_len - k, tag, k)) { upto = r->acc_len - k; break; }
+        for (int t = 0; t < 2; t++) {
+            const char *tg = t ? tag2 : tag;
+            if (!tg) continue;
+            for (size_t k = strlen(tg) - 1; k > 0; k--)
+                if (r->acc_len - r->sent >= k && !strncmp(r->acc + r->acc_len - k, tg, k)) {
+                    if (r->acc_len - k < upto) upto = r->acc_len - k;
+                    break;
+                }
+        }
     }
     if (upto <= r->sent) return 0;
     int bad = send_delta(r, r->acc + r->sent, upto - r->sent);
@@ -2762,6 +3002,54 @@ static void handle(engine *e, int fd) {
             send_all(fd, b, bl);
             free(ec); free(er); free(b);
         }
+    } else if (!strcmp(path, "/v1/prefix")) {
+        // saved prompt prefixes on disk: which model, how many tokens, pinned (a system prompt)
+        sbuf b = {0};
+        sb_put(&b, "{\"prefixes\":[");
+        const char *dir = pc_dir();
+        char names[64][24], mnames[64][300]; int nm = 0;
+        if (dir) {
+            char fp[1200], line[600];
+            snprintf(fp, sizeof fp, "%s/models.txt", dir);
+            FILE *mf = fopen(fp, "r");
+            while (mf && nm < 64 && fgets(line, sizeof line, mf)) {
+                line[strcspn(line, "\n")] = 0;
+                if (strlen(line) < 18) continue;
+                snprintf(names[nm], sizeof names[nm], "%.16s", line);
+                snprintf(mnames[nm], sizeof mnames[nm], "%s", line + 17); nm++;
+            }
+            if (mf) fclose(mf);
+        }
+        DIR *dd = dir ? opendir(dir) : NULL;
+        int k = 0;
+        struct dirent *de;
+        while (dd && (de = readdir(dd))) {
+            size_t L = strlen(de->d_name);
+            if (L < 5 || strcmp(de->d_name + L - 4, ".qpc")) continue;
+            char fp[1600]; struct stat sb; pc_hdr h;
+            snprintf(fp, sizeof fp, "%s/%s", dir, de->d_name);
+            FILE *f = fopen(fp, "rb");
+            if (!f) continue;
+            const int ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == PC_MAGIC;
+            fclose(f);
+            if (!ok || stat(fp, &sb)) continue;
+            char id[24], esc[700], item[1200];
+            snprintf(id, sizeof id, "%016llx", (unsigned long long)h.model);
+            const char *mn = id;
+            for (int i = 0; i < nm; i++) if (!strcmp(names[i], id)) mn = mnames[i];
+            json_escape(mn, esc, sizeof esc);
+            snprintf(item, sizeof item, "%s{\"model\":\"%s\",\"current\":%s,\"tokens\":%d,\"pinned\":%s,\"mb\":%.1f,\"age_s\":%.0f}",
+                     k++ ? "," : "", esc, h.model == e->model_id ? "true" : "false", h.n_tok,
+                     strstr(de->d_name, ".pin.qpc") ? "true" : "false", sb.st_size / 1048576.0, difftime(time(NULL), sb.st_mtime));
+            sb_put(&b, item);
+        }
+        if (dd) closedir(dd);
+        sb_put(&b, "]}");
+        char hdr[256];
+        int hl = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", b.n);
+        send_all(fd, hdr, hl);
+        send_all(fd, b.p, b.n);
+        free(b.p);
     } else if (!strcmp(path, "/v1/stats")) {
         // engine state for the chat page: model, context, expert cache, speculation, last request
         struct expert_store *es = eng_experts(e);
@@ -2780,7 +3068,7 @@ static void handle(engine *e, int fd) {
             "{\"model\":\"%s\",\"arch\":\"%s\",\"n_ctx\":%d,\"ctx_used\":%d,\"cache_gb\":%.1f,"
             "\"cache_hit\":%.4f,\"ssd_gb\":%.2f,\"speculative\":%s,\"draft_accept\":%.4f,"
             "\"vision\":%s,\"idle_s\":%.0f,\"requests\":%ld,\"last\":{\"prompt_tokens\":%d,\"prompt_s\":%.2f,\"gen_tokens\":%d,\"gen_s\":%.2f}%s}",
-            e->model_name, e->lag ? "laguna" : e->mcpm ? "minicpm5_moe" : e->lfm ? "lfm2moe" : e->q35 ? (e->qm.c.mellum ? "mellum" : "qwen35moe") : e->ink ? "inkling2" : "qwen3moe", e->n_ctx, e->n_ctx_tokens,
+            e->model_name, e->lag ? "laguna" : e->mcpm ? "minicpm5_moe" : e->lfm ? "lfm2moe" : e->q35 ? (e->qm.c.mellum ? "mellum" : e->qm.c.q4 ? "qwen4exp" : "qwen35moe") : e->ink ? "inkling2" : "qwen3moe", e->n_ctx, e->n_ctx_tokens,
             experts_cache_gb(es),
             h + mi ? (double)h / (h + mi) : 0, bytes_read(e) / 1e9, spec ? "true" : "false", acc,
             e->mctx ? "true" : "false", now() - e->t_active, e->n_requests, e->last_prompt, e->last_t_prompt, e->last_gen, e->last_t_gen, pr);
@@ -2854,6 +3142,7 @@ static void handle(engine *e, int fd) {
                      : e->lfm ? chat_lfm(roles, contents, tcalls, nm, tools, no_think)
                      : e->ink ? chatml(roles, contents, nm)
                      : e->q35 && e->qm.c.mellum ? chat_mellum(roles, contents, tcalls, nm, tools, think)
+                     : e->q35 && e->qm.c.q4 ? chat_q4(roles, contents, tcalls, nm, tools, think)
                      : e->q35 ? chat_q35(roles, contents, tcalls, nm, tools, think)
                      : chat_qwen(roles, contents, tcalls, nm, tools);
         static long id_seq;   // ids unique within a second too (tool_call ids must not repeat)
@@ -2933,6 +3222,10 @@ static void handle(engine *e, int fd) {
             const char *open = e->mcpm ? "<function name=\"" : "<tool_call>", *close = e->mcpm ? "</function>" : "</tool_call>";
             const char *lastc = NULL;
             for (const char *q = rc.acc; (q = strstr(q, open)); q += strlen(open)) lastc = q;
+            if (!lastc && !e->mcpm) {   // an unwrapped "<function=" call
+                open = "<function="; close = "</function>";
+                for (const char *q = rc.acc; (q = strstr(q, open)); q += strlen(open)) lastc = q;
+            }
             if (lastc && !strstr(lastc, close)) { free(calls); calls = NULL; content_len = rc.acc_len; }
         }
         if (calls) finish = "tool_calls";
@@ -3042,7 +3335,7 @@ static void usage(void) {
             "  quarry serve -m model.gguf [--host 127.0.0.1] [--port 8090] [-c ctx]\n"
             "  quarry update [--force]   pull the latest version, rebuild, restart the service when idle\n"
             "  quarry uninstall          remove the service, settings and Quarry itself (models stay)\n"
-            "  models: Qwen3.5/3.6 MoE (qwen35moe), Mellum 2 (mellum), Qwen3 MoE (qwen3moe), LFM2 MoE (lfm2moe),\n"
+            "  models: Qwen4 (qwen4exp), Qwen3.5/3.6 MoE (qwen35moe), Mellum 2 (mellum), Qwen3 MoE (qwen3moe), LFM2 MoE (lfm2moe),\n"
             "          MiniCPM5 MoE (minicpm5_moe), Laguna (laguna), Inkling 2 (inkling2_loop; --effort 0..0.99 thinking, default 0.2)\n"
             "  quants: all GGUF types (Q2_K..Q8_0, IQ1_S..IQ4_XS, TQ1_0/TQ2_0, MXFP4, F16/BF16, ...);\n"
             "          Q3_K..Q6_K, Q4_0/Q4_1/Q5_0/Q8_0 have Quarry's own kernels, the rest use ggml-cpu's\n"
@@ -3258,6 +3551,7 @@ static int cmd_debug_tools(int argc, char **argv) {
     // QUARRY_RENDER=q35|mellum|lag: render with that template instead of Qwen3-Coder's
     const char *rt = getenv("QUARRY_RENDER");
     if (rt && !strcmp(rt, "q35")) fputs(chat_q35(roles, contents, tcalls, nm, tools, 0), stdout);
+    else if (rt && !strcmp(rt, "q4")) fputs(chat_q4(roles, contents, tcalls, nm, tools, getenv("QUARRY_RENDER_THINK") != NULL), stdout);
     else if (rt && !strcmp(rt, "mellum")) fputs(chat_mellum(roles, contents, tcalls, nm, tools, 0), stdout);
     else if (rt && !strcmp(rt, "lag")) fputs(chat_lag(roles, contents, tcalls, nm, tools, 0), stdout);
     else fputs(chat_qwen(roles, contents, tcalls, nm, tools), stdout);

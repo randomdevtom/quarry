@@ -6,6 +6,14 @@
 // 256-expert MoE (8 used, softmax + renormalize) plus one shared expert gated by a
 // sigmoid. Mirrors llama.cpp's src/models/qwen35moe.cpp and the CPU
 // gated_delta_net op. The multi-token-prediction layer at the end is not used.
+//
+// Qwen4 (qwen4exp, llama.cpp src/models/qwen4exp.cpp) is the same layer stack with three
+// changes: hyper-connections (4 parallel residual streams, mixed into one block input by a
+// low-rank sigmoid gate, the block output added back to each stream with its own weight; they
+// replace every layer norm), an n-gram hash embedding (PLE) added to the streams before layer 1,
+// and QSA on the attention layers: each token attends to the 512 blocks of 4 rows that a small
+// indexer scores highest, plus its own unfinished block (all rows up to ~2k context). The
+// delta net's output gate is a sigmoid instead of SiLU.
 #pragma once
 #include <stdint.h>
 #include "model.h"
@@ -15,6 +23,16 @@ typedef struct {
     int is_attn;
     int is_swa;                     // Mellum: sliding-window attention layer (plain RoPE)
     float *attn_norm, *post_norm;
+    // Qwen4: hyper-connection mixers before the token mixer and before the MoE
+    float *hc_attn_norm, *hc_ffn_norm;      // [hc][n_embd] (already 1 + w)
+    qmat hc_attn_lo, hc_attn_inj, hc_attn_up, hc_ffn_lo, hc_ffn_inj, hc_ffn_up;
+    // Qwen4 PLE (one layer)
+    qmat ple_key, ple_value;
+    float *ple_nk, *ple_nq, *ple_nc;        // [hc][n_embd]
+    float *ple_conv;                        // [hc * n_embd][kernel]
+    // Qwen4 QSA indexer (attention layers)
+    qmat idx_q, idx_k;
+    float *idx_qn, *idx_kn;
     // full attention
     qmat wq, wk, wv, wo;            // wq: [n_head * 2 * hd] rows = per head [q | gate]
     float *q_norm, *k_norm;
@@ -43,6 +61,12 @@ typedef struct {
     int mellum, gated, n_swa;
     float rope_base_swa, yarn_freq_scale, yarn_mscale, yarn_corr[2];
     int sect[4];                    // interleaved M-RoPE sections (Qwen3.5/3.6 vision), 0 if none
+    // Qwen4 (qwen4exp)
+    int q4, hc, hc_lr;              // hyper-connection streams and low rank
+    int ple_layer, ple_ngram, ple_per, ple_nh, ple_dim, ple_kern, ple_hist, ple_eos, ple_img;
+    uint64_t ple_mult[8];
+    uint32_t ple_off[32], ple_vs[32];
+    int idx_nh, idx_hd, idx_topk, kpool;   // QSA indexer heads, head size, row budget, block size
 } q35_cfg;
 
 // lighter prompt reading for tool output, see qwen35.c (QUARRY_TOOL_TOPK)
@@ -96,6 +120,25 @@ typedef struct q35_model {
     uint64_t sp_rows, sp_full;      // rows attended vs rows in context (sparse steps)
     int *pred;                      // [n_layer][16] guesses for the next layer
     int pred_n;                     // guesses per layer
+    // Qwen4
+    qmat head_lo, head_up;          // final hyper-connection mixer (it is the output norm)
+    float *head_norm;
+    float *hcX;                     // the streams [hc][n_embd] of the token being decoded
+    int ple_fd, ple_type;           // n-gram table (second split file): fd, type, row bytes, offset
+    uint64_t ple_rb, ple_off0;
+    float *ple_h;                   // PLE conv history [ple_hist][hc * n_embd], oldest first
+    int ple_prev[8];                // the previous tokens, newest first (-1: none)
+    uint16_t *ik;                   // QSA raw indexer keys [n_attn][n_ctx][idx_hd] fp16
+    float *kp;                      // pooled block keys [n_attn][n_ctx / kpool][idx_hd]
+    int *kp_upto;                   // blocks pooled so far per attention layer
+    int *rpos;                      // RoPE position (t, y, x) of each cache row, for pooled keys
+    float *sp_qsa;                  // block scores + scratch [2][n_ctx]
+    // Qwen4 draft layer: eh_proj split into its token half and its hidden half, the head mixer;
+    // hlast and h2[] hold all hc streams [hc][n_embd]
+    qmat mtp_eh_e, mtp_eh_h, mtp_hlo, mtp_hup;
+    float *mtp_hcnorm, *mtpX;
+    float *ple_hbk;                 // PLE state after the first token of a 2-token step
+    int ple_prevbk[8];
 } q35_model;
 
 int q35_detect(const char *path);

@@ -20,6 +20,8 @@
 
 double q35_prof[8], q35_mp[8], q35_sp[3];   // q35_mp (prefill moe): 0 shared, 1 route, 2 cached experts, 3 streamed experts, 4 stream wait   // 0 delta-net, 1 attention, 2 router, 3 experts, 4 shared expert, 5 output
 static double qnow(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+// floats in hlast: the last hidden (Qwen4: all hyper-connection streams)
+static int hl_n(const q35_cfg *c) { return c->q4 ? c->hc * c->n_embd : c->n_embd; }
 
 static void *xalloc(size_t n) {
     const size_t al = n >= (1u << 21) ? (1u << 21) : 64, sz = n ? (n + al - 1) / al * al : al;
@@ -100,6 +102,15 @@ static float *f32(qg_file *g, const char *name) {
         free(h);
         return p;
     }
+    if (t->type == GT_F16) {   // Qwen4's PLE conv weights
+        const size_t n = t->nbytes / 2;
+        uint16_t *h = xalloc(t->nbytes);
+        read_at(g, h, t->nbytes, t->offset);
+        float *p = xalloc(n * 4);
+        for (size_t i = 0; i < n; i++) p[i] = _cvtsh_ss(h[i]);
+        free(h);
+        return p;
+    }
     if (t->type != GT_F32) { fprintf(stderr, "qwen35: %s is not F32\n", name); exit(1); }
     float *p = xalloc(t->nbytes);
     read_at(g, p, t->nbytes, t->offset);
@@ -121,11 +132,18 @@ static qmat mat(qg_file *g, const char *name, int in_ram, int n_split) {
     return q;
 }
 
+// a merged matrix [a | b] (rows 0..n0 then the rest), read once, as two views
+static void mat_split(qg_file *g, const char *name, int n0, qmat *a, qmat *b) {
+    const qmat q = mat(g, name, 1, 1);
+    *a = q; a->rows = n0;
+    *b = q; b->rows = q.rows - n0; b->data = q.data + (uint64_t)n0 * q.row_bytes; b->file_off += (uint64_t)n0 * q.row_bytes;
+}
+
 int q35_detect(const char *path) {
     qg_file g;
     if (qg_open(&g, path)) return 0;
     const char *a = qg_get_str(&g, "general.architecture");
-    int r = a && (!strcmp(a, "qwen35moe") || !strcmp(a, "mellum"));
+    int r = a && (!strcmp(a, "qwen35moe") || !strcmp(a, "mellum") || !strcmp(a, "qwen4exp"));
     qg_close(&g);
     return r;
 }
@@ -140,6 +158,7 @@ static void q35_expert_fixup(void *ud, int l, int part, uint8_t *data, uint64_t 
     const q35_model *m = ud;
     const qmat *P = part == 0 ? &m->layers[l].gate_exps : part == 1 ? &m->layers[l].up_exps : &m->layers[l].down_exps;
     if (P->type == GT_Q4_KR) q4k_repack_kr(data, bytes / sizeof(block_q4_K));
+    else if (P->type == GT_IQ3S_N4) iq3s_to_n4(data, bytes / IQ3S_BLOCK);
 }
 
 int q35_load(q35_model *m, const char *path, int n_ctx) {
@@ -150,9 +169,10 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
     q35_cfg *c = &m->c;
     const char *arch = qg_get_str(g, "general.architecture");
     c->mellum = arch && !strcmp(arch, "mellum");
+    c->q4 = arch && !strcmp(arch, "qwen4exp");
     c->gated = !c->mellum;
     char kbuf[128];
-#define K(s) (snprintf(kbuf, sizeof kbuf, "%s.%s", c->mellum ? "mellum" : "qwen35moe", s), kbuf)
+#define K(s) (snprintf(kbuf, sizeof kbuf, "%s.%s", c->mellum ? "mellum" : c->q4 ? "qwen4exp" : "qwen35moe", s), kbuf)
     // block_count includes the MTP layer(s) at the end
     c->n_layer = qg_get_int(g, K("block_count"), 0) - qg_get_int(g, K("nextn_predict_layers"), 0);
     {
@@ -197,6 +217,38 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
             c->yarn_corr[1] = ceilf(hi) < nd - 1 ? ceilf(hi) : nd - 1;
         }
     }
+    if (c->q4) {
+        c->hc = qg_get_int(g, K("hyper_connection.count"), 0);
+        c->hc_lr = qg_get_int(g, K("hyper_connection.low_rank"), 0);
+        c->idx_nh = qg_get_int(g, K("attention.indexer.head_count"), 0);
+        c->idx_hd = qg_get_int(g, K("attention.indexer.key_length"), 0);
+        c->idx_topk = qg_get_int(g, K("attention.indexer.top_k"), 0);
+        for (int l = 0; l < c->n_layer; l++) { const int r = arr_int(g, K("attention.compress_ratios"), l, 0); if (r) c->kpool = r; }
+        c->ple_layer = arr_int(g, K("ple.layers"), 0, -1);
+        if (c->ple_layer >= 0) {
+            c->ple_ngram = qg_get_int(g, K("ple.ngram_size"), 0);
+            c->ple_per = qg_get_int(g, K("ple.heads_per_ngram"), 0);
+            c->ple_kern = qg_get_int(g, K("ple.conv_kernel"), 0);
+            c->ple_eos = qg_get_int(g, K("ple.eos_token_id"), 0);
+            c->ple_img = qg_get_int(g, K("ple.image_token_id"), 0);
+            if (!c->ple_img) c->ple_img = c->ple_eos;
+            c->ple_dim = qg_get_int(g, K("embedding_length_per_layer_input"), 0);
+            c->ple_nh = (c->ple_ngram - 1) * c->ple_per;
+            c->ple_hist = (c->ple_kern - 1) * c->ple_ngram;
+            if (c->ple_ngram < 2 || c->ple_ngram > 8 || c->ple_nh > 32 || c->ple_nh * c->ple_dim != c->n_embd || c->ple_kern < 1) {
+                fprintf(stderr, "qwen4: unsupported PLE shape\n"); return -1;
+            }
+            const qg_kv *mk = qg_find_kv(g, K("ple.layer_multipliers")), *ok = qg_find_kv(g, K("ple.head_offsets")), *vk = qg_find_kv(g, K("ple.head_vocab_sizes"));
+            if (!mk || !ok || !vk || mk->arr_n < (uint64_t)c->ple_ngram || ok->arr_n < (uint64_t)c->ple_nh || vk->arr_n < (uint64_t)c->ple_nh) {
+                fprintf(stderr, "qwen4: PLE metadata missing\n"); return -1;
+            }
+            for (int i = 0; i < c->ple_ngram; i++) c->ple_mult[i] = (uint64_t)qg_arr_int(mk, i);
+            for (int h = 0; h < c->ple_nh; h++) { c->ple_off[h] = (uint32_t)qg_arr_int(ok, h); c->ple_vs[h] = (uint32_t)qg_arr_int(vk, h); }
+        }
+        if (c->hc < 2 || c->hc > 8 || c->hc_lr <= 0 || c->hc_lr % 16 || (c->kpool && (c->idx_hd > 256 || c->idx_nh > 16 || c->idx_topk % c->kpool))) {
+            fprintf(stderr, "qwen4: unsupported shape\n"); return -1;
+        }
+    }
     c->key_dim = c->dk * c->n_kh;
     c->conv_dim = 2 * c->key_dim + c->value_dim;
     c->n_ctx = n_ctx;
@@ -210,7 +262,11 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
     if (m->has_mtp && 2 * c->n_used > 16) { fprintf(stderr, "qwen35: %d experts per token: speculative decoding off\n", c->n_used); m->has_mtp = 0; }
 
     m->tok_embd = mat(g, "token_embd.weight", 0, 1);
-    m->output_norm = f32(g, "output_norm.weight");
+    if (c->q4) {   // no output norm: the last hyper-connection mixer is it
+        m->head_norm = f32(g, "output_hc_norm.weight");
+        m->head_lo = mat(g, "output_hc_down.weight", 1, 1);
+        m->head_up = mat(g, "output_hc_up.weight", 1, 1);
+    } else m->output_norm = f32(g, "output_norm.weight");
     {
         const char *on = qg_find_tensor(g, "output.weight") ? "output.weight" : "token_embd.weight";
         // default: a 4-bit copy in RAM finds the top candidates, their exact logits come from the
@@ -267,6 +323,14 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
             m->mtp_enorm = f32(g, NM("nextn.enorm.weight"));
             m->mtp_hnorm = f32(g, NM("nextn.hnorm.weight"));
             m->mtp_head_norm = qg_find_tensor(g, NM("nextn.shared_head_norm.weight")) ? f32(g, NM("nextn.shared_head_norm.weight")) : m->output_norm;
+            if (c->q4) {   // [enorm(e); hnorm(h_s)] -> eh_proj per stream = W_e e + W_h h_s; head mixer
+                m->mtp_eh_e = m->mtp_eh_h = m->eh_proj;
+                m->mtp_eh_e.cols = m->mtp_eh_h.cols = c->n_embd;
+                m->mtp_eh_h.data += m->eh_proj.row_bytes / (m->eh_proj.cols / c->n_embd);   // blocks are uniform (Q4_KR too)
+                m->mtp_hlo = mat(g, NM("nextn.hc_head_down.weight"), 1, 1);
+                m->mtp_hup = mat(g, NM("nextn.hc_head_up.weight"), 1, 1);
+                m->mtp_hcnorm = f32(g, NM("nextn.hc_head_norm.weight"));
+            }
         } else {
             const int rec = c->mellum ? 0 : arr_int(g, K("attention.recurrent_layers"), l, (l + 1) % interval != 0);
             L->is_attn = !rec;
@@ -274,8 +338,36 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
             m->attn_idx[l] = L->is_attn ? m->n_attn++ : -1;
             m->rec_idx[l] = L->is_attn ? -1 : m->n_rec++;
         }
-        L->attn_norm = f32(g, NM("attn_norm.weight"));
-        L->post_norm = f32(g, c->mellum ? NM("ffn_norm.weight") : NM("post_attention_norm.weight"));
+        if (c->q4) {
+            L->hc_attn_norm = f32(g, NM("hc_attn_norm.weight"));
+            L->hc_ffn_norm = f32(g, NM("hc_ffn_norm.weight"));
+            if (find(g, NM("hc_attn_down_inject.weight"), 0)) {
+                mat_split(g, NM("hc_attn_down_inject.weight"), c->hc_lr, &L->hc_attn_lo, &L->hc_attn_inj);
+                mat_split(g, NM("hc_ffn_down_inject.weight"), c->hc_lr, &L->hc_ffn_lo, &L->hc_ffn_inj);
+            } else {
+                L->hc_attn_lo = mat(g, NM("hc_attn_down.weight"), 1, 1); L->hc_attn_inj = mat(g, NM("hc_attn_inject.weight"), 1, 1);
+                L->hc_ffn_lo = mat(g, NM("hc_ffn_down.weight"), 1, 1); L->hc_ffn_inj = mat(g, NM("hc_ffn_inject.weight"), 1, 1);
+            }
+            L->hc_attn_up = mat(g, NM("hc_attn_up.weight"), 1, 1);
+            L->hc_ffn_up = mat(g, NM("hc_ffn_up.weight"), 1, 1);
+            if (l == c->ple_layer) {
+                L->ple_key = mat(g, NM("ple_key.weight"), 1, 1);
+                L->ple_value = mat(g, NM("ple_value.weight"), 1, 1);
+                L->ple_nk = f32(g, NM("ple_norm_key.weight"));
+                L->ple_nq = f32(g, NM("ple_norm_query.weight"));
+                L->ple_nc = f32(g, NM("ple_norm_conv.weight"));
+                L->ple_conv = f32(g, NM("ple_conv1d.weight"));
+            }
+            if (L->is_attn && c->kpool && l < c->n_layer) {   // the draft layer attends densely
+                L->idx_q = mat(g, NM("indexer.q_proj.weight"), 1, 1);
+                L->idx_k = mat(g, NM("indexer.k_proj.weight"), 1, 1);
+                L->idx_qn = f32(g, NM("indexer.q_norm.weight"));
+                L->idx_kn = f32(g, NM("indexer.k_norm.weight"));
+            }
+        } else {
+            L->attn_norm = f32(g, NM("attn_norm.weight"));
+            L->post_norm = f32(g, c->mellum ? NM("ffn_norm.weight") : NM("post_attention_norm.weight"));
+        }
         if (L->is_attn) {
             L->wq = mat(g, NM("attn_q.weight"), 1, 1);
             L->wk = mat(g, NM("attn_k.weight"), 1, 1);
@@ -284,10 +376,10 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
             L->q_norm = f32(g, NM("attn_q_norm.weight"));
             L->k_norm = f32(g, NM("attn_k_norm.weight"));
         } else {
-            L->wqkv = mat(g, NM("attn_qkv.weight"), 1, 1);
-            L->wz = mat(g, NM("attn_gate.weight"), 1, 1);
-            L->walpha = mat(g, NM("ssm_alpha.weight"), 1, 1);
-            L->wbeta = mat(g, NM("ssm_beta.weight"), 1, 1);
+            if (find(g, NM("attn_qkv_gate.weight"), 0)) mat_split(g, NM("attn_qkv_gate.weight"), c->conv_dim, &L->wqkv, &L->wz);
+            else { L->wqkv = mat(g, NM("attn_qkv.weight"), 1, 1); L->wz = mat(g, NM("attn_gate.weight"), 1, 1); }
+            if (find(g, NM("ssm_beta_alpha.weight"), 0)) mat_split(g, NM("ssm_beta_alpha.weight"), c->n_vh, &L->wbeta, &L->walpha);
+            else { L->walpha = mat(g, NM("ssm_alpha.weight"), 1, 1); L->wbeta = mat(g, NM("ssm_beta.weight"), 1, 1); }
             L->wout = mat(g, NM("ssm_out.weight"), 1, 1);
             L->conv_w = f32(g, NM("ssm_conv1d.weight"));
             L->conv_wt = xalloc((size_t)c->conv_dim * c->n_conv * 4);
@@ -324,7 +416,7 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
     m->kc = kv_alloc((size_t)m->n_attn * n_ctx * kvd * 2);
     m->vc = kv_alloc((size_t)m->n_attn * n_ctx * kvd * 2);
     m->rl = xalloc((size_t)c->n_head_kv * n_ctx * sizeof(int));
-    if (n_ctx >= sp_cfg(2) && !c->mellum) {   // block summaries for sparse long-context attention
+    if (n_ctx >= sp_cfg(2) && !c->mellum && !c->q4) {   // block summaries for sparse long-context attention
         m->nsblk = (n_ctx / SBLK + 64) / 64 * 64 + 64;
         m->ksum = xalloc((size_t)m->n_attn * m->nsblk * 2 * kvd * 2);
         m->sum_upto = calloc(m->n_attn, sizeof(int));
@@ -347,13 +439,58 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
         m->conv_bk = xalloc((size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
         m->mtp_kc = kv_alloc((size_t)n_ctx * kvd * 2);
         m->mtp_vc = kv_alloc((size_t)n_ctx * kvd * 2);
-        for (int t = 0; t < 2; t++) { m->h2[t] = xalloc(c->n_embd * 4); m->logits2[t] = xalloc((size_t)c->n_vocab * 4); }
+        for (int t = 0; t < 2; t++) { m->h2[t] = xalloc((size_t)hl_n(c) * 4); m->logits2[t] = xalloc((size_t)c->n_vocab * 4); }
+        if (c->q4) {
+            m->mtpX = xalloc((size_t)c->hc * c->n_embd * 4);
+            m->ple_hbk = xalloc((size_t)c->ple_hist * c->hc * c->n_embd * 4);
+        }
     }
-    m->hlast = xalloc(c->n_embd * 4);
+    m->hlast = xalloc((size_t)hl_n(c) * 4);
     // QUARRY_MTP_FILL=0: the draft layer's KV only gets rows when it drafts (the old behaviour)
     m->mtp_fill = m->has_mtp && !getenv("QUARRY_NO_SPEC") && !(getenv("QUARRY_MTP_FILL") && atoi(getenv("QUARRY_MTP_FILL")) == 0);
     m->conv = xalloc((size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
     m->logits = xalloc((size_t)c->n_vocab * 4);
+    if (c->q4) {
+        m->hcX = xalloc((size_t)c->hc * c->n_embd * 4);
+        m->rpos = xalloc((size_t)n_ctx * 3 * sizeof(int));
+        if (c->kpool) {
+            m->ik = kv_alloc((size_t)m->n_attn * n_ctx * c->idx_hd * 2);
+            m->kp = kv_alloc((size_t)m->n_attn * (n_ctx / c->kpool + 1) * c->idx_hd * 4);
+            m->kp_upto = calloc(m->n_attn, sizeof(int));
+            m->sp_qsa = xalloc((size_t)2 * n_ctx * 4 + 64);
+        }
+        m->ple_fd = -1;
+        for (int i = 0; i < 8; i++) m->ple_prev[i] = -1;
+        if (c->ple_layer >= 0) {
+            m->ple_h = xalloc((size_t)c->ple_hist * c->hc * c->n_embd * 4 + 64);
+            // the table: here or in another split file (NAME-0000k-of-0000n.gguf)
+            const char *tn = "per_layer_token_embd.weight";
+            const qg_tensor *t = qg_find_tensor(g, tn);
+            static qg_file g2;
+            if (!t) {
+                const int nsplit = qg_get_int(g, "split.count", 1);
+                const char *sp = strstr(path, "-00001-of-");
+                for (int k = 2; k <= nsplit && !t && sp; k++) {
+                    char p2[4096];
+                    snprintf(p2, sizeof p2, "%.*s-%05d-of-%s", (int)(sp - path), path, k, sp + 10);
+                    if (qg_open(&g2, p2)) continue;
+                    if ((t = qg_find_tensor(&g2, tn))) break;
+                    qg_close(&g2);
+                }
+            }
+            if (!t) { fprintf(stderr, "qwen4: %s not found (is the second part of the model file next to the first?)\n", tn); return -1; }
+            if (t->ne[0] != c->ple_dim) { fprintf(stderr, "qwen4: PLE table width %lld\n", (long long)t->ne[0]); return -1; }
+            for (int h = 0; h < c->ple_nh; h++)
+                if ((int64_t)c->ple_off[h] + c->ple_vs[h] > t->ne[1]) { fprintf(stderr, "qwen4: PLE table too short\n"); return -1; }
+            m->ple_fd = t == qg_find_tensor(g, tn) ? g->fd : g2.fd;
+            m->ple_type = t->type;
+            m->ple_rb = qg_row_bytes(t->type, t->ne[0]);
+            m->ple_off0 = t->offset;
+            if (qg_find_tensor(t == qg_find_tensor(g, tn) ? g : &g2, "per_layer_token_embd.scale")) {
+                fprintf(stderr, "qwen4: scaled (FP8) PLE tables are not supported\n"); return -1;
+            }
+        }
+    }
     m->pred = calloc((size_t)(c->n_layer + 1) * 16, sizeof(int));
 
     // experts: three parts (gate, up, down); their types differ by layer
@@ -405,30 +542,67 @@ int q35_load(q35_model *m, const char *path, int n_ctx) {
         }
         if (any) { src.fixup = q35_expert_fixup; src.fixup_ud = m; }
     }
+    // QUARRY_N4=1: IQ3_S experts re-stored as exact 4-bit values as they arrive (GT_IQ3S_N4: the
+    // same weights, the kernel ~1.6x faster, but 22% more cache space each and the conversion on
+    // the I/O thread: no faster overall on our laptop, 6.12 vs 6.22 tok/s)
+    uint64_t *room = NULL;
+    if (!m->gpu && getenv("QUARRY_N4") && !src.packed && !getenv("QUARRY_WRITE_PACKED")) {
+        for (int l = 0; l < nl; l++) {
+            qmat *P[3] = {&m->layers[l].gate_exps, &m->layers[l].up_exps, &m->layers[l].down_exps};
+            for (int p = 0; p < 3; p++)
+                if (P[p]->type == GT_IQ3_S && P[p]->cols % QK_K == 0) {
+                    if (!room) { room = calloc(nl * 3, sizeof *room); }
+                    P[p]->type = GT_IQ3S_N4;
+                    P[p]->row_bytes = (uint64_t)(P[p]->cols / QK_K) * IQ3N4_BLOCK;
+                    room[l * 3 + p] = P[p]->row_bytes * P[p]->rows;
+                }
+        }
+        if (room) { src.room = room; src.fixup = q35_expert_fixup; src.fixup_ud = m; }
+    }
     m->experts = experts_open_src(&src);
-    free(off); free(bytes);
+    free(off); free(bytes); free(room);
     m->prefetch_on = getenv("QUARRY_NO_PREFETCH") ? 0 : 1;
     return 0;
 }
 
+// Qwen4's PLE state: the conv history and the previous tokens
+static size_t ple_state_bytes(const q35_model *m) {
+    const q35_cfg *c = &m->c;
+    return m->ple_h ? (size_t)c->ple_hist * c->hc * c->n_embd * 4 + sizeof m->ple_prev : 0;
+}
 size_t q35_state_bytes(const q35_model *m) {
     const q35_cfg *c = &m->c;
     // + the last hidden state: the draft layer's next KV row is built from it
-    return (size_t)m->n_rec * c->n_vh * c->dv * c->dk * 4 + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4 + (size_t)c->n_embd * 4;
+    return (size_t)m->n_rec * c->n_vh * c->dv * c->dk * 4 + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4 + (size_t)hl_n(c) * 4
+         + ple_state_bytes(m);
 }
 void q35_state_save(const q35_model *m, void *dst) {
     const q35_cfg *c = &m->c;
     const size_t h = (size_t)c->n_vh * c->dv * c->dk * 4;
     for (int r = 0; r < m->n_rec; r++) memcpy((char *)dst + r * h, m->sp[r], h);
     memcpy((char *)dst + m->n_rec * h, m->conv, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
-    memcpy((char *)dst + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4, m->hlast, (size_t)c->n_embd * 4);
+    char *p = (char *)dst + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4;
+    memcpy(p, m->hlast, (size_t)hl_n(c) * 4);
+    p += (size_t)hl_n(c) * 4;
+    if (m->ple_h) {
+        const size_t hb = (size_t)c->ple_hist * c->hc * c->n_embd * 4;
+        memcpy(p, m->ple_h, hb);
+        memcpy(p + hb, m->ple_prev, sizeof m->ple_prev);
+    }
 }
 void q35_state_load(q35_model *m, const void *src) {
     const q35_cfg *c = &m->c;
     const size_t h = (size_t)c->n_vh * c->dv * c->dk * 4;
     for (int r = 0; r < m->n_rec; r++) memcpy(m->sp[r], (const char *)src + r * h, h);
     memcpy(m->conv, (const char *)src + m->n_rec * h, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
-    memcpy(m->hlast, (const char *)src + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4, (size_t)c->n_embd * 4);
+    const char *p = (const char *)src + m->n_rec * h + (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4;
+    memcpy(m->hlast, p, (size_t)hl_n(c) * 4);
+    p += (size_t)hl_n(c) * 4;
+    if (m->ple_h) {
+        const size_t hb = (size_t)c->ple_hist * c->hc * c->n_embd * 4;
+        memcpy(m->ple_h, p, hb);
+        memcpy(m->ple_prev, p + hb, sizeof m->ple_prev);
+    }
     m->mtp_n = 0;
 }
 void q35_state_reset(q35_model *m) {
@@ -436,6 +610,10 @@ void q35_state_reset(q35_model *m) {
     const size_t h = (size_t)c->n_vh * c->dv * c->dk * 4;
     for (int r = 0; r < m->n_rec; r++) memset(m->sp[r], 0, h);
     memset(m->conv, 0, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
+    if (m->ple_h) {
+        memset(m->ple_h, 0, (size_t)c->ple_hist * c->hc * c->n_embd * 4);
+        for (int i = 0; i < 8; i++) m->ple_prev[i] = -1;
+    }
     m->mtp_n = 0;
 }
 
@@ -490,6 +668,12 @@ static inline __m512 silu_ps(__m512 x) {
     const __m512 one = _mm512_set1_ps(1.0f);
     return _mm512_div_ps(x, _mm512_add_ps(one, exp_ps(_mm512_sub_ps(_mm512_setzero_ps(), x))));
 }
+static inline __m512 sigmoid_ps(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, exp_ps(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+// the delta net's output gate: SiLU (Qwen3.5/3.6), sigmoid (Qwen4)
+static inline __m512 zgate_ps(const q35_cfg *c, __m512 z) { return c->q4 ? sigmoid_ps(z) : silu_ps(z); }
 // g[i] = silu(g[i]) * h[i]
 static void silu_mul(float *g, const float *h, size_t n) {
     size_t i = 0;
@@ -506,20 +690,22 @@ static inline __m512 f16x16(const uint16_t *p) { return _mm512_cvtph_ps(_mm256_l
 // quantized activations for one input vector, both layouts, made on demand
 typedef struct {
     const float *x;
-    int n, have_k, have_32, have_kr;
+    int n, have_k, have_32, have_kr, have_p;
     block_q8_K *qk;
     block_q8_K qkr[16];             // q8_K in the Q4_KR order (n <= 4096; only Q4_KR rows need it)
+    block_q8_K qkp[16];             // q8_K in the IQ3 kernels' order (n <= 4096)
     act32 a;
     gq_in g;                        // other GGML types (quants.h)
 } qin;
 static void qin_init(qin *q, const float *x, int n, block_q8_K *kbuf, int8_t *qs, float *d, int32_t *s) {
-    q->x = x; q->n = n; q->have_k = q->have_32 = q->have_kr = 0; gq_reset(&q->g, x, n);
+    q->x = x; q->n = n; q->have_k = q->have_32 = q->have_kr = q->have_p = 0; gq_reset(&q->g, x, n);
     q->qk = kbuf; q->a = (act32){qs, d, s};
 }
 // types with a kernel of Quarry's own here; the rest go through ggml-cpu (quants.h)
 static inline int native_type(int type) {
     switch (type) {
-    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q4_KR: case GT_Q5_K: case GT_Q6_K: case GT_F32: case GT_F16: return 1;
+    case GT_Q8_0: case GT_Q5_0: case GT_Q4_0: case GT_Q4_1: case GT_Q3_K: case GT_Q4_K: case GT_Q4_KR: case GT_Q5_K: case GT_Q6_K: case GT_F32: case GT_F16:
+    case GT_IQ3_XXS: case GT_IQ3_S: case GT_IQ3S_N4: case GT_IQ4_XS: return 1;
     }
     return 0;
 }
@@ -534,6 +720,7 @@ static void qin_need(qin *q, int type) {
     if (type == GT_Q8_0 || type == GT_Q5_0 || type == GT_Q4_0 || type == GT_Q4_1) {
         if (!q->have_32) { quantize_row_a32(q->x, q->a, q->n); q->have_32 = 1; }
     } else if (!q->have_k) { quantize_row_q8_K(q->x, q->qk, q->n); q->have_k = 1; }
+    if ((type == GT_IQ3_XXS || type == GT_IQ3_S) && !q->have_p && q->n <= 16 * QK_K) { q8k_permute_iq(q->qk, q->qkp, q->n); q->have_p = 1; }
 }
 static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
     switch (type) {
@@ -546,6 +733,10 @@ static inline float row_dot(int type, const uint8_t *row, int n, const qin *q) {
     case GT_Q4_KR: return vec_dot_q4_KR_q8_KR(n, (const block_q4_K *)row, q->qkr);
     case GT_Q5_K: return vec_dot_q5_K_q8_K(n, (const block_q5_K *)row, q->qk);
     case GT_Q6_K: return vec_dot_q6_K_q8_K(n, (const block_q6_K *)row, q->qk);
+    case GT_IQ3_XXS: return q->have_p ? vec_dot_iq3_xxs_q8p(n, row, q->qkp) : vec_dot_iq3_xxs_q8_K(n, row, q->qk);
+    case GT_IQ3_S: return q->have_p ? vec_dot_iq3_s_q8p(n, row, q->qkp) : vec_dot_iq3_s_q8_K(n, row, q->qk);
+    case GT_IQ3S_N4: return vec_dot_iq3n4_q8_K(n, row, q->qk);
+    case GT_IQ4_XS: return vec_dot_iq4xs_q8_K(n, row, q->qk);
     case GT_F32: {   // small matrices some quants keep unquantized (e.g. bartowski's ssm_alpha/ssm_beta)
         const float *w = (const float *)row;
         __m512 acc = _mm512_setzero_ps();
@@ -790,7 +981,7 @@ static void delta_net(q35_model *m, const q35_layer *L, int ri, const float *xn,
         const __m512 rv = _mm512_set1_ps(1.0f / sqrtf(dotf(oh, oh, c->dv) / c->dv + c->eps));
         for (int j = 0; j < c->dv; j += 16)
             _mm512_storeu_ps(oh + j, _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(oh + j), rv),
-                             _mm512_loadu_ps(L->ssm_norm + j)), silu_ps(_mm512_loadu_ps(zh + j))));
+                             _mm512_loadu_ps(L->ssm_norm + j)), zgate_ps(c, _mm512_loadu_ps(zh + j))));
     }
     q35_prof[7] += qnow() - td; td = qnow();
     qin q2;
@@ -864,6 +1055,7 @@ static void attn_prep(const q35_model *m, const q35_layer *L, const float *qg, f
     float cs[256], sn[256];
     const int rp = rpos + m->rope_delta;
     rope_cs(c, L, rp, rp, rp, cs, sn);
+    if (m->rpos && L != &m->layers[c->n_layer]) { int *w = m->rpos + (size_t)widx * 3; w[0] = w[1] = w[2] = rp; }
     for (int h = 0; h < NH + NKV; h++) {
         float *p = h < NH ? qh_all + (size_t)h * HD : k + (size_t)(h - NH) * HD;
         if (h < NH) memcpy(p, qg + (size_t)h * qs, HD * 4);
@@ -887,6 +1079,8 @@ static void attn_prep(const q35_model *m, const q35_layer *L, const float *qg, f
 void q35_sparse_set(int budget, int recent, int min_ctx, int reselect) { sp_cfg(0); sp_v[0] = budget; sp_v[1] = recent; sp_v[2] = min_ctx; sp_v[3] = reselect; }
 // rows at or after pos are about to be rewritten: drop their block summaries
 void q35_kv_from(q35_model *m, int pos) {
+    if (m->kp_upto)
+        for (int a = 0; a < m->n_attn; a++) if (m->kp_upto[a] * m->c.kpool > pos) m->kp_upto[a] = pos / m->c.kpool;
     if (!m->sum_upto) return;
     for (int a = 0; a < m->n_attn; a++) {
         if (m->sum_upto[a] * SBLK > pos) m->sum_upto[a] = pos / SBLK;
@@ -1157,6 +1351,82 @@ static void attn_rows(const q35_model *m, const uint16_t *kc, const uint16_t *vc
     }
 }
 
+
+// ---------------- Qwen4 QSA: which rows an attention query reads ----------------
+// Rows are grouped in blocks of kpool in cache order. A block's key for the indexer is the mean
+// of its members' raw indexer keys, RMS-normed and rotated to its first member's position. A
+// token at row r sees the (r + 1) / kpool complete blocks and the (r + 1) % kpool rows of its
+// own unfinished block; when more than top_k / kpool blocks are visible it reads the ones the
+// indexer scores highest: sum over its heads of relu(q_h . k_block) / sqrt(head size).
+static uint16_t *ik_row(const q35_model *m, int ai, int r) { return m->ik + ((size_t)ai * m->c.n_ctx + r) * m->c.idx_hd; }
+static float *kp_blk(const q35_model *m, int ai, int b) { return m->kp + ((size_t)ai * (m->c.n_ctx / m->c.kpool + 1) + b) * m->c.idx_hd; }
+static void qsa_pool(q35_model *m, const q35_layer *L, int ai, int upto) {
+    const q35_cfg *c = &m->c;
+    const int KP = c->kpool, HDI = c->idx_hd, half = c->n_rot / 2;
+    const int b0 = m->kp_upto[ai];
+    if (upto <= b0) return;
+    #pragma omp parallel for schedule(static) if (upto - b0 > 8)
+    for (int b = b0; b < upto; b++) {
+        float v[256] = {0}, cs[256], sn[256];
+        for (int k = 0; k < KP; k++) {
+            const uint16_t *r = ik_row(m, ai, b * KP + k);
+            for (int i = 0; i < HDI; i++) v[i] += _cvtsh_ss(r[i]);
+        }
+        for (int i = 0; i < HDI; i++) v[i] /= KP;
+        float *o = kp_blk(m, ai, b);
+        rmsnorm(o, v, L->idx_kn, HDI, c->eps);
+        const int *rp = m->rpos + (size_t)b * KP * 3;
+        rope_cs(c, L, rp[0], rp[1], rp[2], cs, sn);
+        for (int i = 0; i < half; i++) {
+            const float a = o[i], bb = o[i + half];
+            o[i] = a * cs[i] - bb * sn[i];
+            o[i + half] = a * sn[i] + bb * cs[i];
+        }
+    }
+    m->kp_upto[ai] = upto;
+}
+// the indexer query of one token (already projected: qi [idx_nh * idx_hd]), normed and rotated
+static void qsa_query(const q35_model *m, const q35_layer *L, float *qi, int py, int px, int pt) {
+    const q35_cfg *c = &m->c;
+    const int HDI = c->idx_hd, half = c->n_rot / 2;
+    float cs[256], sn[256];
+    rope_cs(c, L, pt, py, px, cs, sn);
+    for (int h = 0; h < c->idx_nh; h++) {
+        float *p = qi + (size_t)h * HDI;
+        rmsnorm(p, p, L->idx_qn, HDI, c->eps);
+        for (int i = 0; i < half; i++) {
+            const float a = p[i], b = p[i + half];
+            p[i] = a * cs[i] - b * sn[i];
+            p[i + half] = a * sn[i] + b * cs[i];
+        }
+    }
+}
+// rows for a query at row S - 1 into rl (ascending); returns their count. qi: its indexer query
+// (only read when the context is past the budget). sc: scratch for one score per block.
+static int qsa_rows(q35_model *m, const q35_layer *L, int ai, int S, const float *qi, int *rl, float *sc, float *tmp) {
+    const q35_cfg *c = &m->c;
+    const int KP = c->kpool, nvis = S / KP, ntop = c->idx_topk / KP, HDI = c->idx_hd;
+    int n = 0;
+    if (nvis <= ntop) { for (int r = 0; r < S; r++) rl[n++] = r; return n; }
+    qsa_pool(m, L, ai, nvis);
+    const float scale = 1.0f / sqrtf((float)HDI);
+    #pragma omp parallel for schedule(static)
+    for (int b = 0; b < nvis; b++) {
+        const float *k = kp_blk(m, ai, b);
+        float t = 0;
+        for (int h = 0; h < c->idx_nh; h++) { const float d = dotf(qi + (size_t)h * HDI, k, HDI); t += d > 0 ? d : 0; }
+        sc[b] = t * scale;
+    }
+    memcpy(tmp, sc, nvis * sizeof(float));
+    const float thr = kth_largest(tmp, nvis, ntop - 1);
+    int eq = ntop;
+    for (int b = 0; b < nvis; b++) if (sc[b] > thr) eq--;
+    for (int b = 0; b < nvis; b++)
+        if (sc[b] > thr || (sc[b] == thr && eq-- > 0))
+            for (int k = 0; k < KP; k++) rl[n++] = b * KP + k;
+    for (int r = nvis * KP; r < S; r++) rl[n++] = r;   // its own unfinished block
+    return n;
+}
 // one token: projections, write K/V at row widx (RoPE position rpos), attend over rows [0, S)
 static void attention(q35_model *m, const q35_layer *L, int ai, uint16_t *kc, uint16_t *vc, int widx, int rpos, int S,
                       const float *xn, float *out, scratch *s) {
@@ -1165,14 +1435,30 @@ static void attention(q35_model *m, const q35_layer *L, int ai, uint16_t *kc, ui
     qin q;
     qin_init(&q, xn, c->n_embd, s->qk, s->a_qs, s->a_d, s->a_s);
     float *qg = s->t1, *k = s->t2, *v = s->t3;
-    mv_job jobs[3] = {{&L->wq, qg}, {&L->wk, k}, {&L->wv, v}};
-    mv_multi(jobs, 3, &q);
+    const int qsa = c->q4 && L->idx_k.data;
+    float ikr[256];
+    mv_job jobs[4] = {{&L->wq, qg}, {&L->wk, k}, {&L->wv, v}, {&L->idx_k, ikr}};
+    mv_multi(jobs, 3 + qsa, &q);
     attn_prep(m, L, qg, k, v, s->big, rpos, kc, vc, widx);
     float *ao = s->t2 + kvd;   // after k: NH*HD floats fit (t2 has max(conv_dim, 2*NH*HD))
     int rn[16];
     float *qh[1] = {s->big}, *aos[1] = {ao}, *att[1] = {s->att};
     const float *qgs[1] = {qg};
-    attn_select(m, ai, kc, S, 1, qh, attn_lo(c, L, S), rn);
+    if (qsa) {
+        f32_to_f16(ik_row(m, ai, widx), ikr, c->idx_hd);
+        float qi[16 * 256];
+        if (S / c->kpool > c->idx_topk / c->kpool) {
+            mv_job jq = {&L->idx_q, qi};
+            mv_multi(&jq, 1, &q);
+            const int *rp = m->rpos + (size_t)widx * 3;
+            qsa_query(m, L, qi, rp[1], rp[2], rp[0]);
+        }
+        const int n = qsa_rows(m, L, ai, S, qi, m->rl, m->sp_qsa, m->sp_qsa + c->n_ctx);
+        for (int h = 0; h < c->n_head_kv; h++) {
+            if (h) memcpy(m->rl + (size_t)h * c->n_ctx, m->rl, n * sizeof(int));
+            rn[h] = n;
+        }
+    } else attn_select(m, ai, kc, S, 1, qh, attn_lo(c, L, S), rn);
     attn_rows(m, kc, vc, 1, &S, qh, qgs, aos, att, rn);
     qin q2;
     qin_init(&q2, ao, c->n_head * c->hd, s->qk2, s->a_qs2, s->a_d2, s->a_s2);
@@ -1494,7 +1780,195 @@ static void mtp_kv_chunk(q35_model *m, const int *toks, const float *X, int T, i
     free(cat); free(E); free(hn); free(K); free(V);
 }
 
+
+// ======================= Qwen4: hyper-connections and the n-gram embedding =======================
+
+static float *q4buf(int which, size_t n) {   // grow-only scratch
+    static float *b[8];
+    static size_t cap[8];
+    if (cap[which] < n) { free(b[which]); b[which] = aligned_alloc(64, (n * 4 + 63) / 64 * 64); cap[which] = n; }
+    return b[which];
+}
+
+// one token's streams X [hc][D] mixed into the block input out [D]: each stream RMS-normed with
+// its own gamma, gated by sigmoid(up(silu(down(all streams) / hc))), then averaged. wc (if the
+// mixer has an inject matrix): the weight each stream gets the block output back with,
+// 2 * sigmoid(inject(all streams) / hc)
+static void hc_mix(q35_model *m, const float *X, const float *wn, const qmat *lo, const qmat *inj, const qmat *up,
+                   float *out, float *wc, scratch *s) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, H = c->hc, HD = H * D, LR = c->hc_lr;
+    float *xn = q4buf(0, HD), *gt = q4buf(1, HD), *lw = q4buf(2, LR + 16), iw[8];
+    for (int k = 0; k < H; k++) rmsnorm(xn + (size_t)k * D, X + (size_t)k * D, wn + (size_t)k * D, D, c->eps);
+    qin q;
+    qin_init(&q, xn, HD, s->qk, s->a_qs, s->a_d, s->a_s);
+    mv_job jobs[2] = {{lo, lw}, {inj, iw}};
+    mv_multi(jobs, inj ? 2 : 1, &q);
+    for (int i = 0; i < LR; i++) lw[i] = siluf(lw[i] / H);
+    qin q2;
+    qin_init(&q2, lw, LR, s->qk2, s->a_qs2, s->a_d2, s->a_s2);
+    mv_job ju = {up, gt};
+    mv_multi(&ju, 1, &q2);
+    const __m512 ih = _mm512_set1_ps(1.0f / H);
+    for (int i = 0; i < D; i += 16) {
+        __m512 a = _mm512_setzero_ps();
+        for (int k = 0; k < H; k++)
+            a = _mm512_fmadd_ps(_mm512_loadu_ps(xn + (size_t)k * D + i), sigmoid_ps(_mm512_loadu_ps(gt + (size_t)k * D + i)), a);
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(a, ih));
+    }
+    if (inj && wc) for (int k = 0; k < H; k++) wc[k] = 2.0f * sigmoidf(iw[k] / H);
+}
+static void hc_combine(const q35_cfg *c, float *X, const float *res, const float *wc) {
+    const int D = c->n_embd;
+    for (int k = 0; k < c->hc; k++) {
+        float *x = X + (size_t)k * D;
+        const __m512 w = _mm512_set1_ps(wc[k]);
+        for (int i = 0; i < D; i += 16) _mm512_storeu_ps(x + i, _mm512_fmadd_ps(w, _mm512_loadu_ps(res + i), _mm512_loadu_ps(x + i)));
+    }
+}
+
+// PLE rows of one token: ctx[0] = the token, ctx[j] = the one j back (EOS from the first EOS or
+// missing token back on). For each n-gram length n: mixed = xor of ctx[j] * mult[j], j < n; head
+// h of that length reads row mixed % vocab[h] + offset[h]
+static void ple_rows(const q35_cfg *c, const int *ctx, uint32_t *rows) {
+    for (int n = 2; n <= c->ple_ngram; n++) {
+        uint64_t mixed = (uint64_t)ctx[0] * c->ple_mult[0];
+        for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * c->ple_mult[j];
+        for (int g = 0; g < c->ple_per; g++) {
+            const int h = (n - 2) * c->ple_per + g;
+            rows[h] = (uint32_t)(mixed % c->ple_vs[h]) + c->ple_off[h];
+        }
+    }
+}
+
+// the n-gram embedding added to the streams of T consecutive tokens (toks NULL: image rows),
+// X [T][hc * D]; m->ple_prev / m->ple_h carry the previous tokens and the conv history
+static void ple_apply(q35_model *m, const q35_layer *L, const int *toks, int T, float *X, scratch *s) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, H = c->hc, HD = H * D, NH = c->ple_nh, PD = c->ple_dim, NG = c->ple_ngram;
+    const int KN = c->ple_kern, HIST = c->ple_hist;
+    float *EMB = q4buf(3, (size_t)T * D), *KEY = q4buf(4, (size_t)T * HD), *VAL = q4buf(5, (size_t)T * D);
+    float *NRM = q4buf(6, (size_t)T * HD), *G = q4buf(7, (size_t)T * H + 16);
+    // table rows: one read per (token, head), in parallel (the table is on the SSD)
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int t = 0; t < T; t++) {
+        int ctx[8];
+        ctx[0] = toks ? toks[t] : c->ple_img;
+        int cut = 0;
+        for (int j = 1; j < NG; j++) {
+            const int u = t - j;
+            const int tt = u >= 0 ? (toks ? toks[u] : c->ple_img) : m->ple_prev[-u - 1];
+            cut = cut || tt < 0 || tt == c->ple_eos;
+            ctx[j] = cut ? c->ple_eos : tt;
+        }
+        uint32_t rows[32];
+        ple_rows(c, ctx, rows);
+        uint8_t buf[4096];
+        for (int h = 0; h < NH; h++) {
+            const uint64_t off = m->ple_off0 + (uint64_t)rows[h] * m->ple_rb;
+            if (pread(m->ple_fd, buf, m->ple_rb, (off_t)off) != (ssize_t)m->ple_rb) memset(buf, 0, m->ple_rb);
+            dequant_row(m->ple_type, buf, EMB + (size_t)t * D + (size_t)h * PD, PD);
+        }
+    }
+    if (T == 1) {
+        qin q;
+        qin_init(&q, EMB, D, s->qk, s->a_qs, s->a_d, s->a_s);
+        mv_job jobs[2] = {{&L->ple_key, KEY}, {&L->ple_value, VAL}};
+        mv_multi(jobs, 2, &q);
+    } else {
+        mm(&L->ple_key, EMB, D, T, KEY, HD);
+        mm(&L->ple_value, EMB, D, T, VAL, D);
+    }
+    // per stream: gate = sigmoid(signed sqrt(normed key . normed stream / sqrt(D))), the value
+    // scaled by it, and that RMS-normed for the conv
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) {
+        const float *v = VAL + (size_t)t * D;
+        const float vms = dotf(v, v, D) / D;
+        for (int k = 0; k < H; k++) {
+            const float *kk = KEY + (size_t)t * HD + (size_t)k * D, *x = X + (size_t)t * HD + (size_t)k * D;
+            const float rk = 1.0f / sqrtf(dotf(kk, kk, D) / D + c->eps), rx = 1.0f / sqrtf(dotf(x, x, D) / D + c->eps);
+            const float *nk = L->ple_nk + (size_t)k * D, *nq = L->ple_nq + (size_t)k * D;
+            double d = 0;
+            for (int i = 0; i < D; i++) d += (double)(kk[i] * nk[i]) * (x[i] * nq[i]);
+            const float sd = (float)d * rk * rx / sqrtf((float)D);
+            const float mag = sqrtf(fmaxf(fabsf(sd), 1e-6f));
+            const float g = sigmoidf(sd > 0 ? mag : sd < 0 ? -mag : 0.0f);
+            G[t * H + k] = g;
+            const float rg = 1.0f / sqrtf(g * g * vms + c->eps);
+            const float *nc = L->ple_nc + (size_t)k * D;
+            float *o = NRM + (size_t)t * HD + (size_t)k * D;
+            for (int i = 0; i < D; i++) o[i] = v[i] * g * rg * nc[i];
+        }
+    }
+    // causal depthwise conv over time, dilated by the n-gram size, then SiLU; both added
+    float *hist = m->ple_h;
+    #pragma omp parallel for schedule(static)
+    for (int ch = 0; ch < HD; ch++) {
+        const float *w = L->ple_conv + (size_t)ch * KN;
+        for (int t = 0; t < T; t++) {
+            float acc = 0;
+            for (int k = 0; k < KN; k++) {
+                const int u = t - (KN - 1 - k) * NG;
+                acc += w[k] * (u >= 0 ? NRM[(size_t)u * HD + ch] : hist[(size_t)(HIST + u) * HD + ch]);
+            }
+            X[(size_t)t * HD + ch] += VAL[(size_t)t * D + ch % D] * G[t * H + ch / D] + siluf(acc);
+        }
+        for (int j = 0; j < HIST; j++) {   // keep the last HIST inputs (ascending j reads ahead of writes)
+            const int u = T - HIST + j;
+            hist[(size_t)j * HD + ch] = u >= 0 ? NRM[(size_t)u * HD + ch] : hist[(size_t)(j + T) * HD + ch];
+        }
+    }
+    int np[8];
+    for (int i = 0; i < 8; i++) { const int u = T - 1 - i; np[i] = u >= 0 ? (toks ? toks[u] : c->ple_img) : m->ple_prev[-u - 1]; }
+    memcpy(m->ple_prev, np, sizeof np);
+}
+
+double q4_prof[4];   // decode: hc mixes, ple, moe, attention+delta-net
+static void q4_mtp_kv_row(q35_model *m, int tok, const float *hprev, int pos);
+static float *q4_forward(q35_model *m, int token, int pos) {
+    const q35_cfg *c = &m->c;
+    scratch *s = scr(m);
+    const int D = c->n_embd;
+    float *X = m->hcX, *xn = s->xn, *res = s->moe, wc[8];
+    if (m->mtp_fill) q4_mtp_kv_row(m, token, m->hlast, pos);
+    embed(m, token, s->x);
+    for (int k = 0; k < c->hc; k++) memcpy(X + (size_t)k * D, s->x, D * 4);
+    for (int l = 0; l < c->n_layer; l++) {
+        const q35_layer *L = &m->layers[l];
+        double th = qnow();
+        if (l == c->ple_layer) ple_apply(m, L, &token, 1, X, s);
+        q4_prof[1] += qnow() - th; th = qnow();
+        hc_mix(m, X, L->hc_attn_norm, &L->hc_attn_lo, &L->hc_attn_inj, &L->hc_attn_up, xn, wc, s);
+        q4_prof[0] += qnow() - th;
+        double t0 = qnow();
+        if (L->is_attn) {
+            const int ai = m->attn_idx[l];
+            attention(m, L, ai, kc_layer(m, ai), vc_layer(m, ai), pos, pos, pos + 1, xn, res, s);
+            q35_prof[1] += qnow() - t0;
+        } else { delta_net(m, L, m->rec_idx[l], xn, res, s); q35_prof[0] += qnow() - t0; }
+        th = qnow();
+        hc_combine(c, X, res, wc);
+        hc_mix(m, X, L->hc_ffn_norm, &L->hc_ffn_lo, &L->hc_ffn_inj, &L->hc_ffn_up, xn, wc, s);
+        q4_prof[0] += qnow() - th; th = qnow();
+        moe(m, l, xn, xn, res, s);
+        q4_prof[2] += qnow() - th; th = qnow();
+        hc_combine(c, X, res, wc);
+        q4_prof[0] += qnow() - th;
+    }
+    memcpy(m->hlast, X, (size_t)c->hc * D * 4);
+    hc_mix(m, X, m->head_norm, &m->head_lo, NULL, &m->head_up, xn, NULL, s);
+    double t0 = qnow();
+    const float *xs[1] = {xn};
+    float *ls[1] = {m->logits};
+    scratch *ss[1] = {s};
+    out_logits(m, xs, 1, ls, 1, ss, 0);
+    q35_prof[5] += qnow() - t0;
+    return m->logits;
+}
+
 float *q35_forward(q35_model *m, int token, int pos) {
+    if (m->c.q4) { q35_kv_from(m, pos); return q4_forward(m, token, pos); }
     const q35_cfg *c = &m->c;
     q35_kv_from(m, pos);
     scratch *s = scr(m);
@@ -1541,6 +2015,12 @@ static inline void row_dot2(int type, const uint8_t *row, int n, const qin *q0, 
     case GT_Q4_K: vec_dot2_q4_K_q8_K(n, (const block_q4_K *)row, q0->qk, q1->qk, r0, r1); return;
     case GT_Q4_KR: vec_dot2_q4_KR_q8_KR(n, (const block_q4_K *)row, q0->qkr, q1->qkr, r0, r1); return;
     case GT_Q5_K: vec_dot2_q5_K_q8_K(n, (const block_q5_K *)row, q0->qk, q1->qk, r0, r1); return;
+    case GT_Q6_K: vec_dot2_q6_K_q8_K(n, (const block_q6_K *)row, q0->qk, q1->qk, r0, r1); return;
+    case GT_Q8_0: vec_dot2_q8_0_a32(n, (const block_q8_0 *)row, q0->a, q1->a, r0, r1); return;
+    case GT_IQ3_XXS: if (q0->have_p && q1->have_p) { vec_dot2_iq3_xxs_q8p(n, row, q0->qkp, q1->qkp, r0, r1); return; } break;
+    case GT_IQ3_S: if (q0->have_p && q1->have_p) { vec_dot2_iq3_s_q8p(n, row, q0->qkp, q1->qkp, r0, r1); return; } break;
+    case GT_IQ3S_N4: vec_dot2_iq3n4_q8_K(n, row, q0->qk, q1->qk, r0, r1); return;
+    case GT_IQ4_XS: vec_dot2_iq4xs_q8_K(n, row, q0->qk, q1->qk, r0, r1); return;
     }
     *r0 = row_dot(type, row, n, q0);
     *r1 = row_dot(type, row, n, q1);
@@ -1639,7 +2119,7 @@ static void delta_net2(q35_model *m, const q35_layer *L, int ri, const float *xn
             const __m512 rv = _mm512_set1_ps(1.0f / sqrtf(dotf(oh, oh, DV) / DV + c->eps));
             for (int j = 0; j < DV; j += 16)
                 _mm512_storeu_ps(oh + j, _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(oh + j), rv),
-                                 _mm512_loadu_ps(L->ssm_norm + j)), silu_ps(_mm512_loadu_ps(zh + j))));
+                                 _mm512_loadu_ps(L->ssm_norm + j)), zgate_ps(c, _mm512_loadu_ps(zh + j))));
         }
     }
     q35_prof[7] += qnow() - td; td = qnow();
@@ -1739,7 +2219,7 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
         float pw[16];
         float pw1[16];
         const float *g0 = xn0, *g1 = xn1;   // normed with the next layer's weights, as in moe()
-        if (!q35_pf_samenorm()) {
+        if (!q35_pf_samenorm() && !c->q4) {
             rmsnorm(s0->xp, x0, m->layers[l + 1].post_norm, D, c->eps);
             rmsnorm(s1->xp, x1, m->layers[l + 1].post_norm, D, c->eps);
             g0 = s0->xp, g1 = s1->xp;
@@ -1821,7 +2301,7 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
             else { ep[ne][0] = ep[ne][1] = -1; ep[ne][pt[j]] = j; ne++; }
         }
         float *G = s0->eg, *H = s0->eh;
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(dynamic, 64)
         for (int r = 0; r < ne * 2 * F; r++) {
             const int e = r / (2 * F), rr = r % (2 * F), a = ep[e][0], b = ep[e][1], j = a >= 0 ? a : b;
             const int up = rr >= F, ri = up ? rr - F : rr, ty = up ? ut : gt;
@@ -1839,7 +2319,7 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
             qin_need(&hq[j], dt);
         }
         float *O = s0->eo;
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(dynamic, 64)
         for (int r = 0; r < ne * D; r++) {
             const int e = r / D, rr = r % D, a = ep[e][0], b = ep[e][1], j = a >= 0 ? a : b;
             const uint8_t *row = dw[j] + (uint64_t)rr * drb;
@@ -1876,8 +2356,249 @@ static void moe2(q35_model *m, int l, const float *xn0, const float *xn1, const 
     q35_prof[3] += qnow() - t0;
 }
 
+// ======================= Qwen4 speculative decoding =======================
+// The draft layer reads the main model's last streams h (all hc of them, before the head mixer)
+// and the next token e: streams x_s = eh_proj [enorm(e); hnorm_s(h_s)], then one attention +
+// MoE layer with hyper-connections, then its own head mixer and the shared output layer.
+
+// draft-layer input streams X [hc][D] from a token and the streams before it
+static void q4_mtp_in(q35_model *m, int tok, const float *hprev, float *X, scratch *s) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, H = c->hc;
+    float *e = s->t3, *en = s->big, *hn = s->big + D, *ye = s->att;
+    embed(m, tok, e);
+    rmsnorm(en, e, m->mtp_enorm, D, c->eps);
+    qin q;
+    qin_init(&q, en, D, s->qk, s->a_qs, s->a_d, s->a_s);
+    mv_job je = {&m->mtp_eh_e, ye};
+    mv_multi(&je, 1, &q);
+    for (int k = 0; k < H; k += 2) {
+        float *h0 = hn, *h1 = hn + D;
+        rmsnorm(h0, hprev + (size_t)k * D, m->mtp_hnorm + (size_t)k * D, D, c->eps);
+        rmsnorm(h1, hprev + (size_t)(k + 1) * D, m->mtp_hnorm + (size_t)(k + 1) * D, D, c->eps);
+        qin q0, q1;
+        qin_init(&q0, h0, D, s->qk2, s->a_qs2, s->a_d2, s->a_s2);
+        qin_init(&q1, h1, D, s->qk, s->a_qs, s->a_d, s->a_s);   // the token's input is done with them
+        mv2_job jh = {&m->mtp_eh_h, X + (size_t)k * D, X + (size_t)(k + 1) * D};
+        mv_multi2(&jh, 1, &q0, &q1);
+        for (int i = 0; i < D; i++) { X[(size_t)k * D + i] += ye[i]; X[(size_t)(k + 1) * D + i] += ye[i]; }
+    }
+}
+// the draft layer's KV row at pos (token tok, streams hprev of pos - 1)
+static void q4_mtp_kv_row(q35_model *m, int tok, const float *hprev, int pos) {
+    const q35_cfg *c = &m->c;
+    const q35_layer *L = &m->layers[c->n_layer];
+    scratch *s = scr1(m);
+    float *X = q4buf(6, (size_t)c->hc * c->n_embd), *xn = s->xn;
+    q4_mtp_in(m, tok, hprev, X, s);
+    hc_mix(m, X, L->hc_attn_norm, &L->hc_attn_lo, NULL, &L->hc_attn_up, xn, NULL, s);
+    qin q;
+    qin_init(&q, xn, c->n_embd, s->qk, s->a_qs, s->a_d, s->a_s);
+    float *k = s->t1, *v = s->t2;
+    mv_job jk[2] = {{&L->wk, k}, {&L->wv, v}};
+    mv_multi(jk, 2, &q);
+    mtp_kv_store(m, k, v, pos);
+}
+// rows pos0.. of a prompt chunk; HX holds the chunk's final streams [T][hc * D]
+static void q4_mtp_kv_chunk(q35_model *m, const int *toks, const float *HX, int T, int pos0) {
+    const q35_cfg *c = &m->c;
+    const q35_layer *L = &m->layers[c->n_layer];
+    const int D = c->n_embd, H = c->hc, HD = H * D, LR = c->hc_lr, kvd = c->n_head_kv * c->hd, B = 128;
+    float *E = malloc((size_t)B * D * 4), *YE = malloc((size_t)B * D * 4), *HN = malloc((size_t)B * HD * 4);
+    float *R = malloc((size_t)B * HD * 4), *G = malloc((size_t)B * HD * 4), *LO = malloc((size_t)B * (LR + 16) * 4);
+    float *XN = malloc((size_t)B * D * 4), *K = malloc((size_t)B * kvd * 4), *V = malloc((size_t)B * kvd * 4);
+    for (int b0 = 0; b0 < T; b0 += B) {
+        const int n = T - b0 < B ? T - b0 : B;
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) {
+            const int t = b0 + i;
+            embed(m, toks[t], YE + (size_t)i * D);
+            rmsnorm(E + (size_t)i * D, YE + (size_t)i * D, m->mtp_enorm, D, c->eps);
+            const float *hp = t == 0 ? m->hlast : HX + (size_t)(t - 1) * HD;
+            for (int k = 0; k < H; k++) rmsnorm(HN + (size_t)i * HD + (size_t)k * D, hp + (size_t)k * D, m->mtp_hnorm + (size_t)k * D, D, c->eps);
+        }
+        mm(&m->mtp_eh_e, E, D, n, YE, D);
+        mm(&m->mtp_eh_h, HN, D, n * H, R, D);   // every stream as its own row
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < H; k++) {
+                float *r = R + (size_t)i * HD + (size_t)k * D;
+                for (int j = 0; j < D; j++) r[j] += YE[(size_t)i * D + j];
+                rmsnorm(HN + (size_t)i * HD + (size_t)k * D, r, L->hc_attn_norm + (size_t)k * D, D, c->eps);
+            }
+        mm(&L->hc_attn_lo, HN, HD, n, LO, LR);
+        for (size_t i = 0; i < (size_t)n * LR; i++) LO[i] = siluf(LO[i] / H);
+        mm(&L->hc_attn_up, LO, LR, n, G, HD);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < D; j++) {
+                float a = 0;
+                for (int k = 0; k < H; k++) { const size_t o = (size_t)i * HD + (size_t)k * D + j; a += HN[o] * sigmoidf(G[o]); }
+                XN[(size_t)i * D + j] = a / H;
+            }
+        mm(&L->wk, XN, D, n, K, kvd);
+        mm(&L->wv, XN, D, n, V, kvd);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) mtp_kv_store(m, K + (size_t)i * kvd, V + (size_t)i * kvd, pos0 + b0 + i);
+    }
+    memcpy(m->hlast, HX + (size_t)(T - 1) * HD, (size_t)HD * 4);
+    free(E); free(YE); free(HN); free(R); free(G); free(LO); free(XN); free(K); free(V);
+}
+static int q4_draft(q35_model *m, int tok, int pos) {
+    const q35_cfg *c = &m->c;
+    scratch *s = scr(m);
+    const int D = c->n_embd;
+    const q35_layer *L = &m->layers[c->n_layer];
+    float *X = m->mtpX, *xn = s->xn, *res = s->moe, wc[8];
+    double t0 = qnow();
+    q4_mtp_in(m, tok, m->hlast, X, s);
+    hc_mix(m, X, L->hc_attn_norm, &L->hc_attn_lo, &L->hc_attn_inj, &L->hc_attn_up, xn, wc, s);
+    {
+        static int win = -1;
+        if (win < 0) win = getenv("QUARRY_MTP_WIN") ? atoi(getenv("QUARRY_MTP_WIN")) : 4096;
+        const size_t kvd = (size_t)c->n_head_kv * c->hd;
+        const int lo = pos + 1 > win ? pos + 1 - win : 0;
+        attention(m, L, -1, m->mtp_kc + lo * kvd, m->mtp_vc + lo * kvd, pos - lo, pos, pos - lo + 1, xn, res, s);
+    }
+    hc_combine(c, X, res, wc);
+    hc_mix(m, X, L->hc_ffn_norm, &L->hc_ffn_lo, &L->hc_ffn_inj, &L->hc_ffn_up, xn, wc, s);
+    {   // QUARRY_MTP_K: experts per token in the draft layer (fewer: fewer expert loads for the
+        // cache, a little lower acceptance, never a different output)
+        static int mk = -1;
+        if (mk < 0) mk = getenv("QUARRY_MTP_K") ? atoi(getenv("QUARRY_MTP_K")) : 0;
+        q35_cfg *cw = &m->c;
+        const int keep = cw->n_used;
+        if (mk > 0 && mk < keep) cw->n_used = mk;
+        moe(m, c->n_layer, xn, NULL, res, s);
+        cw->n_used = keep;
+    }
+    hc_combine(c, X, res, wc);
+    hc_mix(m, X, m->mtp_hcnorm, &m->mtp_hlo, NULL, &m->mtp_hup, xn, NULL, s);
+    const float *xs[1] = {xn};
+    float *ls[1] = {m->logits2[1]};
+    scratch *ss[1] = {s};
+    static int dv = -1;
+    if (dv < 0) dv = getenv("QUARRY_DRAFT_VOCAB") ? atoi(getenv("QUARRY_DRAFT_VOCAB")) : 65536;
+    const int nv = dv > 0 && dv < c->n_vocab ? dv : c->n_vocab;
+    out_logits(m, xs, 1, ls, 0, ss, nv);
+    int best = 0;
+    for (int i = 1; i < nv; i++) if (ls[0][i] > ls[0][best]) best = i;
+    m->draft_seconds += qnow() - t0;
+    m->dtok = best, m->dpos = pos + 1;
+    (void)D;
+    return best;
+}
+// hc_mix for two tokens, each weight row read once
+static void hc_mix2(q35_model *m, const float *X0, const float *X1, const float *wn, const qmat *lo, const qmat *inj, const qmat *up,
+                    float *out0, float *out1, float *wc0, float *wc1, scratch *s0, scratch *s1) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, H = c->hc, HD = H * D, LR = c->hc_lr;
+    const float *X[2] = {X0, X1};
+    float *xn[2] = {q4buf(0, HD), q4buf(3, HD)}, *gt[2] = {q4buf(1, HD), q4buf(4, HD)}, *lw[2] = {q4buf(2, LR + 16), q4buf(5, LR + 16)};
+    float iw[2][8], *out[2] = {out0, out1}, *wc[2] = {wc0, wc1};
+    for (int t = 0; t < 2; t++)
+        for (int k = 0; k < H; k++) rmsnorm(xn[t] + (size_t)k * D, X[t] + (size_t)k * D, wn + (size_t)k * D, D, c->eps);
+    qin q0, q1;
+    qin_init(&q0, xn[0], HD, s0->qk, s0->a_qs, s0->a_d, s0->a_s);
+    qin_init(&q1, xn[1], HD, s1->qk, s1->a_qs, s1->a_d, s1->a_s);
+    mv2_job jobs[2] = {{lo, lw[0], lw[1]}, {inj, iw[0], iw[1]}};
+    mv_multi2(jobs, inj ? 2 : 1, &q0, &q1);
+    for (int t = 0; t < 2; t++) for (int i = 0; i < LR; i++) lw[t][i] = siluf(lw[t][i] / H);
+    qin p0, p1;
+    qin_init(&p0, lw[0], LR, s0->qk2, s0->a_qs2, s0->a_d2, s0->a_s2);
+    qin_init(&p1, lw[1], LR, s1->qk2, s1->a_qs2, s1->a_d2, s1->a_s2);
+    mv2_job ju = {up, gt[0], gt[1]};
+    mv_multi2(&ju, 1, &p0, &p1);
+    const __m512 ih = _mm512_set1_ps(1.0f / H);
+    for (int t = 0; t < 2; t++) {
+        for (int i = 0; i < D; i += 16) {
+            __m512 a = _mm512_setzero_ps();
+            for (int k = 0; k < H; k++)
+                a = _mm512_fmadd_ps(_mm512_loadu_ps(xn[t] + (size_t)k * D + i), sigmoid_ps(_mm512_loadu_ps(gt[t] + (size_t)k * D + i)), a);
+            _mm512_storeu_ps(out[t] + i, _mm512_mul_ps(a, ih));
+        }
+        if (inj && wc[t]) for (int k = 0; k < H; k++) wc[t][k] = 2.0f * sigmoidf(iw[t][k] / H);
+    }
+}
+// Qwen4 attention for two tokens: indexer keys stored for both; QSA rows per token past the budget
+static void attention2_q4(q35_model *m, const q35_layer *L, int ai, const float *xn0, const float *xn1, int pos,
+                          float *out0, float *out1, scratch *s0, scratch *s1) {
+    const q35_cfg *c = &m->c;
+    const int kvd = c->n_head_kv * c->hd, NI = c->idx_nh * c->idx_hd;
+    qin q0, q1;
+    qin_init(&q0, xn0, c->n_embd, s0->qk, s0->a_qs, s0->a_d, s0->a_s);
+    qin_init(&q1, xn1, c->n_embd, s1->qk, s1->a_qs, s1->a_d, s1->a_s);
+    float ik0[256], ik1[256];
+    const int S1 = pos + 2, need_q = S1 / c->kpool > c->idx_topk / c->kpool;
+    float *qi0 = q4buf(6, NI), *qi1 = q4buf(7, NI);
+    mv2_job jobs[5] = {{&L->wq, s0->t1, s1->t1}, {&L->wk, s0->t2, s1->t2}, {&L->wv, s0->t3, s1->t3}, {&L->idx_k, ik0, ik1}, {&L->idx_q, qi0, qi1}};
+    mv_multi2(jobs, need_q ? 5 : 4, &q0, &q1);
+    uint16_t *kc = kc_layer(m, ai), *vc = vc_layer(m, ai);
+    scratch *ss[2] = {s0, s1};
+    float *iks[2] = {ik0, ik1}, *qis[2] = {qi0, qi1};
+    for (int t = 0; t < 2; t++) {
+        attn_prep(m, L, ss[t]->t1, ss[t]->t2, ss[t]->t3, ss[t]->big, pos + t, kc, vc, pos + t);
+        f32_to_f16(ik_row(m, ai, pos + t), iks[t], c->idx_hd);
+    }
+    for (int t = 0; t < 2; t++) {   // token 0 does not see row pos + 1: its rows stop at pos
+        int rn[16], S = pos + 1 + t;
+        if (S / c->kpool > c->idx_topk / c->kpool) {
+            const int *rp = m->rpos + (size_t)(pos + t) * 3;
+            qsa_query(m, L, qis[t], rp[1], rp[2], rp[0]);
+        }
+        const int n = qsa_rows(m, L, ai, S, qis[t], m->rl, m->sp_qsa, m->sp_qsa + c->n_ctx);
+        for (int h = 0; h < c->n_head_kv; h++) {
+            if (h) memcpy(m->rl + (size_t)h * c->n_ctx, m->rl, n * sizeof(int));
+            rn[h] = n;
+        }
+        float *qh[1] = {ss[t]->big}, *aos[1] = {ss[t]->t2 + kvd}, *att[1] = {ss[t]->att};
+        const float *qgs[1] = {ss[t]->t1};
+        attn_rows(m, kc, vc, 1, &S, qh, qgs, aos, att, rn);
+    }
+    qin p0, p1;
+    qin_init(&p0, s0->t2 + kvd, c->n_head * c->hd, s0->qk2, s0->a_qs2, s0->a_d2, s0->a_s2);
+    qin_init(&p1, s1->t2 + kvd, c->n_head * c->hd, s1->qk2, s1->a_qs2, s1->a_d2, s1->a_s2);
+    mv2_job j2 = {&L->wo, out0, out1};
+    mv_multi2(&j2, 1, &p0, &p1);
+}
+static void q4_forward2(q35_model *m, int tok0, int tok1, int pos) {
+    const q35_cfg *c = &m->c;
+    scratch *s0 = scr(m), *s1 = scr1(m);
+    const int D = c->n_embd, HD = c->hc * D;
+    float *X0 = m->h2[0], *X1 = m->h2[1], *n0 = s0->xn, *n1 = s1->xn, *r0 = s0->moe, *r1 = s1->moe, wc0[8], wc1[8];
+    embed(m, tok0, s0->x);
+    embed(m, tok1, s1->x);
+    for (int k = 0; k < c->hc; k++) { memcpy(X0 + (size_t)k * D, s0->x, D * 4); memcpy(X1 + (size_t)k * D, s1->x, D * 4); }
+    for (int l = 0; l < c->n_layer; l++) {
+        const q35_layer *L = &m->layers[l];
+        if (l == c->ple_layer) {   // token by token, keeping the state after token 0 for a rejected draft
+            ple_apply(m, L, &tok0, 1, X0, s0);
+            memcpy(m->ple_hbk, m->ple_h, (size_t)c->ple_hist * HD * 4);
+            memcpy(m->ple_prevbk, m->ple_prev, sizeof m->ple_prev);
+            ple_apply(m, L, &tok1, 1, X1, s1);
+        }
+        hc_mix2(m, X0, X1, L->hc_attn_norm, &L->hc_attn_lo, &L->hc_attn_inj, &L->hc_attn_up, n0, n1, wc0, wc1, s0, s1);
+        double t0 = qnow();
+        if (L->is_attn) { attention2_q4(m, L, m->attn_idx[l], n0, n1, pos, r0, r1, s0, s1); q35_prof[1] += qnow() - t0; }
+        else { delta_net2(m, L, m->rec_idx[l], n0, n1, r0, r1, s0, s1); q35_prof[0] += qnow() - t0; }
+        hc_combine(c, X0, r0, wc0);
+        hc_combine(c, X1, r1, wc1);
+        hc_mix2(m, X0, X1, L->hc_ffn_norm, &L->hc_ffn_lo, &L->hc_ffn_inj, &L->hc_ffn_up, n0, n1, wc0, wc1, s0, s1);
+        moe2(m, l, n0, n1, n0, n1, r0, r1, s0, s1);
+        hc_combine(c, X0, r0, wc0);
+        hc_combine(c, X1, r1, wc1);
+    }
+    hc_mix2(m, X0, X1, m->head_norm, &m->head_lo, NULL, &m->head_up, n0, n1, NULL, NULL, s0, s1);
+    double t0 = qnow();
+    const float *xs[2] = {n0, n1};
+    scratch *ss[2] = {s0, s1};
+    out_logits(m, xs, 2, m->logits2, 1, ss, 0);
+    q35_prof[5] += qnow() - t0;
+}
+
 void q35_forward2(q35_model *m, int tok0, int tok1, int pos) {
     q35_kv_from(m, pos);
+    if (m->c.q4) { q4_forward2(m, tok0, tok1, pos); return; }
     const q35_cfg *c = &m->c;
     scratch *s0 = scr(m), *s1 = scr1(m);
     const int D = c->n_embd;
@@ -1909,6 +2630,21 @@ void q35_forward2(q35_model *m, int tok0, int tok1, int pos) {
 void q35_commit(q35_model *m, int keep_both) {
     const q35_cfg *c = &m->c;
     m->spec_steps++;
+    if (c->q4) {
+        const size_t HD = (size_t)c->hc * c->n_embd;
+        if (keep_both) {
+            m->spec_accepted++;
+            for (int r = 0; r < m->n_rec; r++) { float *t = m->sp[r]; m->sp[r] = m->sp_alt[r]; m->sp_alt[r] = t; }
+            if (m->mtp_fill && m->dpos > 0 && m->dpos < c->n_ctx) q4_mtp_kv_row(m, m->dtok, m->h2[0], m->dpos);
+            memcpy(m->hlast, m->h2[1], HD * 4);
+        } else {
+            memcpy(m->conv, m->conv_bk, (size_t)m->n_rec * (c->n_conv - 1) * c->conv_dim * 4);
+            memcpy(m->ple_h, m->ple_hbk, (size_t)c->ple_hist * HD * 4);
+            memcpy(m->ple_prev, m->ple_prevbk, sizeof m->ple_prev);
+            memcpy(m->hlast, m->h2[0], HD * 4);
+        }
+        return;
+    }
     if (keep_both) {
         m->spec_accepted++;
         for (int r = 0; r < m->n_rec; r++) { float *t = m->sp[r]; m->sp[r] = m->sp_alt[r]; m->sp_alt[r] = t; }
@@ -1923,6 +2659,7 @@ void q35_commit(q35_model *m, int keep_both) {
 
 // MTP: x = eh_proj([enorm(embed(tok)); hnorm(hlast)]), one attention + MoE block, then the LM head
 int q35_draft(q35_model *m, int tok, int pos) {
+    if (m->c.q4) return q4_draft(m, tok, pos);
     const q35_cfg *c = &m->c;
     scratch *s = scr(m);
     const int D = c->n_embd;
@@ -2099,6 +2836,9 @@ static void mm_q3k_s8(int type, const uint8_t *base, uint64_t rb, int rows, int 
             for (int r = 0; r < nr; r++) {
                 const uint8_t *row = base + (uint64_t)(r0 + r) * rb;
                 if (type == GT_Q3_K) q3k_repack_row((const block_q3_K *)row, cols, pk + r * nbk);
+                else if (type == GT_IQ3_XXS || type == GT_IQ3_S) iq3_repack_row(type, row, cols, pk + r * nbk);
+                else if (type == GT_IQ3S_N4) iq3n4_repack_row(row, cols, pk + r * nbk);
+                else if (type == GT_IQ4_XS) iq4xs_repack_row(row, cols, pk + r * nbk);
                 else requant_row_s8(type, row, cols, pk + r * nbk, tbuf[tid]);
             }
             if (tid == 0) q35_mp[type == GT_Q3_K ? 5 : 6] += qnow() - tr;
@@ -2190,7 +2930,8 @@ static void mm_any(int type, const uint8_t *base, uint64_t rb, int rows, int col
         return;
     }
     const int k = type == GT_Q3_K || type == GT_Q4_K || type == GT_Q5_K || type == GT_Q6_K ||
-                  type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q8_0 || type == GT_Q4_KR;
+                  type == GT_Q4_0 || type == GT_Q4_1 || type == GT_Q8_0 || type == GT_Q4_KR ||
+                  type == GT_IQ3_XXS || type == GT_IQ3_S || type == GT_IQ3S_N4 || type == GT_IQ4_XS;   // IQ*: dequantized, then int8 like the K-quants
     if (k && cols % QK_K == 0 && !getenv("QUARRY_PF_F32")) mm_q3k_s8(type, base, rb, rows, cols, X, ldx, T, Y, ldy);
     else mm_f32(type, base, rb, rows, cols, X, ldx, T, Y, ldy);
 }
@@ -2211,15 +2952,18 @@ typedef struct {
     float *X, *XN, *A, *B, *C, *Z, *AB, *O, *R;
     float *G, *H, *EO;                 // per expert: gathered tokens' gate/up/out
     float *GX;                         // gathered inputs [T][D]
+    float *HX, *HN, *HG, *LO, *WC;     // Qwen4: streams, normed streams, gates [T][hc * D], low rank, combine weights
     int *sel; float *wsel;             // [T][K]
     int *cnt, *off, *tok; float *tokw; // tokens grouped by expert
 } q35_pfbuf;
 
+// tokens per prompt chunk: Qwen4 keeps 4 streams per token, so its chunks are smaller (1024)
+static int pf_tm(const q35_model *m) { const int t = Q35_PF_T; return m->c.q4 && t > 1024 ? 1024 : t; }
 static q35_pfbuf *pf_get(q35_model *m) {
     static q35_pfbuf b;
     if (b.cap) return &b;
     const q35_cfg *c = &m->c;
-    const int T = Q35_PF_T, D = c->n_embd;
+    const int T = pf_tm(m), D = c->n_embd;
     int mx = c->conv_dim;
     if (c->n_head * c->hd * 2 > mx) mx = c->n_head * c->hd * 2;
     b.cap = T;
@@ -2233,6 +2977,11 @@ static q35_pfbuf *pf_get(q35_model *m) {
     b.sel = xalloc((size_t)T * 16 * 4); b.wsel = xalloc((size_t)T * 16 * 4);
     b.cnt = xalloc((c->n_expert + 1) * 4); b.off = xalloc((c->n_expert + 1) * 4);
     b.tok = xalloc((size_t)T * 16 * 4); b.tokw = xalloc((size_t)T * 16 * 4);
+    if (c->q4) {
+        const size_t hd = (size_t)c->hc * D;
+        b.HX = xalloc(T * hd * 4); b.HN = xalloc(T * hd * 4); b.HG = xalloc(T * hd * 4);
+        b.LO = xalloc((size_t)T * (c->hc_lr + 16) * 4); b.WC = xalloc((size_t)T * 16 * 4);
+    }
     return &b;
 }
 
@@ -2312,7 +3061,7 @@ static void pf_delta_net(q35_model *m, const q35_layer *L, int ri, q35_pfbuf *b,
             const __m512 rv = _mm512_set1_ps(r);
             for (int j = 0; j < c->dv; j += 16)
                 _mm512_storeu_ps(oh + j, _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(oh + j), rv),
-                                 _mm512_loadu_ps(L->ssm_norm + j)), silu_ps(_mm512_loadu_ps(zh + j))));
+                                 _mm512_loadu_ps(L->ssm_norm + j)), zgate_ps(c, _mm512_loadu_ps(zh + j))));
         }
     }
     q35_prof[4] += qnow() - tp; tp = qnow();
@@ -2336,6 +3085,11 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
         float cs[256], sn[256];
         if (m->pf_rp) rope_cs(c, L, m->pf_rp[t], m->pf_rp[T + t], m->pf_rp[2 * T + t], cs, sn);
         else { const int rp = pos + m->rope_delta; rope_cs(c, L, rp, rp, rp, cs, sn); }
+        if (m->rpos) {
+            int *w = m->rpos + (size_t)pos * 3;
+            if (m->pf_rp) { w[0] = m->pf_rp[t]; w[1] = m->pf_rp[T + t]; w[2] = m->pf_rp[2 * T + t]; }
+            else w[0] = w[1] = w[2] = pos + m->rope_delta;
+        }
         float *qg = QG + (size_t)t * QD, *k = K + (size_t)t * kvd;
         for (int h = 0; h < NH + NKV; h++) {
             float *p = h < NH ? qg + (size_t)h * QS : k + (size_t)(h - NH) * HD;   // q in place, gate after it
@@ -2350,12 +3104,24 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
         f32_to_f16(vc + (size_t)pos * kvd, V + (size_t)t * kvd, kvd);
     }
     kv_summarize(m, ai, kc, (pos0 + T) / SBLK);
+    // Qwen4 QSA: raw indexer keys for every row; the tokens past the row budget pick their rows
+    // one at a time after the batched pass, which takes the ones that still see everything
+    const int qsa = c->q4 && L->idx_k.data;
+    int TC = T;
+    if (qsa) {
+        const int HDI = c->idx_hd;
+        float *IK = b->C;   // V is in the cache now
+        mm(&L->idx_k, b->XN, D, T, IK, HDI);
+        for (int t = 0; t < T; t++) f32_to_f16(ik_row(m, ai, pos0 + t), IK + (size_t)t * HDI, HDI);
+        const int lim = (c->idx_topk / c->kpool + 1) * c->kpool - 1 - pos0;
+        TC = lim < 0 ? 0 : lim < T ? lim : T;
+    }
     double tcore = qnow();
     const float scale = 1.0f / sqrtf((float)HD);
     // work item: QB query tokens x the gqa heads sharing one KV head. K/V rows are converted
     // to f32 a block at a time and reused by all of the item's queries.
     enum { QB = 16, KB = 64 };
-    const int NQ = QB * gqa, nqb = (T + QB - 1) / QB, S_all = pos0 + T;
+    const int NQ = QB * gqa, nqb = (TC + QB - 1) / QB, S_all = pos0 + T;
     // long prompts: each query block attends to the first block, its top QUARRY_ATTN_BUDGET rows
     // by the block bound (max over its queries) and the last QUARRY_ATTN_RECENT rows before it
     const int sparse = m->sum_upto && !L->is_swa && S_all >= sp_cfg(2);
@@ -2381,7 +3147,7 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
         #pragma omp for schedule(dynamic, 1)
         for (int item = 0; item < nqb * NKV; item++) {
             const int qb = nqb - 1 - item / NKV, kvh = item % NKV;      // longest first
-            const int tq0 = qb * QB, tq1 = tq0 + QB < T ? tq0 + QB : T, nt = tq1 - tq0;
+            const int tq0 = qb * QB, tq1 = tq0 + QB < TC ? tq0 + QB : TC, nt = tq1 - tq0;
             const int S = pos0 + tq1;                                   // keys needed by the last query
             const float *qp[256];
             int qpos[256], qlo[256], jlo[256], jhi[256];
@@ -2546,6 +3312,30 @@ static void pf_attention(q35_model *m, const q35_layer *L, int ai, q35_pfbuf *b,
         if (tid_ >= 64) free(att);
         free(Kf); free(Vf); free(Kt); free(acc); free(rl); free(bsc); free(btmp);
     }
+    if (TC < T) {   // QSA: each remaining token over the rows its indexer picks
+        const int NI = c->idx_nh * c->idx_hd;
+        float *IQ = b->C;
+        mm(&L->idx_q, b->XN + (size_t)TC * D, D, T - TC, IQ, NI);
+        scratch *sc = scr(m);
+        float *qh0 = q4buf(2, (size_t)NH * HD + c->hc_lr + 16);
+        for (int t = TC; t < T; t++) {
+            const int row = pos0 + t, S = row + 1;
+            float *qi = IQ + (size_t)(t - TC) * NI;
+            const int *rp = m->rpos + (size_t)row * 3;
+            qsa_query(m, L, qi, rp[1], rp[2], rp[0]);
+            int rn[16];
+            const int n = qsa_rows(m, L, ai, S, qi, m->rl, m->sp_qsa, m->sp_qsa + c->n_ctx);
+            for (int h = 0; h < NKV; h++) {
+                if (h) memcpy(m->rl + (size_t)h * c->n_ctx, m->rl, n * sizeof(int));
+                rn[h] = n;
+            }
+            const float *qg = QG + (size_t)t * QD;
+            for (int h = 0; h < NH; h++) memcpy(qh0 + (size_t)h * HD, qg + (size_t)h * QS, HD * 4);
+            float *qh[1] = {qh0}, *aos[1] = {AO + (size_t)t * NH * HD}, *att[1] = {sc->att};
+            const float *qgs[1] = {qg};
+            attn_rows(m, kc, vc, 1, &S, qh, qgs, aos, att, rn);
+        }
+    }
     q35_mp[7] += qnow() - tcore;
     mm(&L->wo, AO, NH * HD, T, b->R, D);
 }
@@ -2669,9 +3459,80 @@ static void pf_moe(q35_model *m, int l, q35_pfbuf *b, int T) {
     m->expert_loads += nm;
 }
 
+// hc_mix for a chunk: streams b->HX [T][hc * D] -> block inputs out [T][D], weights b->WC [T][hc]
+static void pf_hc_mix(q35_model *m, q35_pfbuf *b, int T, const float *wn, const qmat *lo, const qmat *inj, const qmat *up, float *out) {
+    const q35_cfg *c = &m->c;
+    const int D = c->n_embd, H = c->hc, HD = H * D, LR = c->hc_lr;
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++)
+        for (int k = 0; k < H; k++)
+            rmsnorm(b->HN + (size_t)t * HD + (size_t)k * D, b->HX + (size_t)t * HD + (size_t)k * D, wn + (size_t)k * D, D, c->eps);
+    mm(lo, b->HN, HD, T, b->LO, LR);
+    if (inj) mm(inj, b->HN, HD, T, b->WC, 16);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++) {
+        for (int i = 0; i < LR; i++) b->LO[(size_t)t * LR + i] = siluf(b->LO[(size_t)t * LR + i] / H);
+        if (inj) for (int k = 0; k < H; k++) b->WC[(size_t)t * 16 + k] = 2.0f * sigmoidf(b->WC[(size_t)t * 16 + k] / H);
+    }
+    mm(up, b->LO, LR, T, b->HG, HD);
+    const __m512 ih = _mm512_set1_ps(1.0f / H);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++)
+        for (int i = 0; i < D; i += 16) {
+            __m512 a = _mm512_setzero_ps();
+            for (int k = 0; k < H; k++) {
+                const size_t o = (size_t)t * HD + (size_t)k * D + i;
+                a = _mm512_fmadd_ps(_mm512_loadu_ps(b->HN + o), sigmoid_ps(_mm512_loadu_ps(b->HG + o)), a);
+            }
+            _mm512_storeu_ps(out + (size_t)t * D + i, _mm512_mul_ps(a, ih));
+        }
+}
+static void pf_hc_combine(const q35_cfg *c, q35_pfbuf *b, int T) {
+    const int D = c->n_embd, H = c->hc, HD = H * D;
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++)
+        for (int k = 0; k < H; k++) {
+            float *x = b->HX + (size_t)t * HD + (size_t)k * D;
+            const float *r = b->R + (size_t)t * D;
+            const __m512 w = _mm512_set1_ps(b->WC[(size_t)t * 16 + k]);
+            for (int i = 0; i < D; i += 16) _mm512_storeu_ps(x + i, _mm512_fmadd_ps(w, _mm512_loadu_ps(r + i), _mm512_loadu_ps(x + i)));
+        }
+}
+static int pf_chunk_q4(q35_model *m, const int *tokens, const float *emb, int T, int pos0) {
+    const q35_cfg *c = &m->c;
+    q35_pfbuf *b = pf_get(m);
+    const int D = c->n_embd, HD = c->hc * D;
+    if (emb) memcpy(b->X, emb, (size_t)T * D * 4);
+    else for (int t = 0; t < T; t++) embed(m, tokens[t], b->X + (size_t)t * D);
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; t++)
+        for (int k = 0; k < c->hc; k++) memcpy(b->HX + (size_t)t * HD + (size_t)k * D, b->X + (size_t)t * D, D * 4);
+    for (int l = 0; l < c->n_layer; l++) {
+        const q35_layer *L = &m->layers[l];
+        quarry_pf_prog = pos0 + (int)((long)T * l / c->n_layer);
+        if (quarry_poll) quarry_poll();
+        if (quarry_abort && tokens) return 1;
+        if (l == c->ple_layer) ple_apply(m, L, tokens, T, b->HX, scr(m));
+        pf_hc_mix(m, b, T, L->hc_attn_norm, &L->hc_attn_lo, &L->hc_attn_inj, &L->hc_attn_up, b->XN);
+        double t0 = qnow();
+        if (L->is_attn) { pf_attention(m, L, m->attn_idx[l], b, T, pos0); q35_prof[1] += qnow() - t0; }
+        else { pf_delta_net(m, L, m->rec_idx[l], b, T); q35_prof[0] += qnow() - t0; }
+        pf_hc_combine(c, b, T);
+        pf_hc_mix(m, b, T, L->hc_ffn_norm, &L->hc_ffn_lo, &L->hc_ffn_inj, &L->hc_ffn_up, b->XN);
+        t0 = qnow();
+        pf_moe(m, l, b, T);
+        q35_prof[3] += qnow() - t0;
+        pf_hc_combine(c, b, T);
+    }
+    if (m->mtp_fill && tokens) q4_mtp_kv_chunk(m, tokens, b->HX, T, pos0);
+    else memcpy(m->hlast, b->HX + (size_t)(T - 1) * c->hc * D, (size_t)c->hc * D * 4);
+    return 0;
+}
+
 // returns 1 when the request was cancelled part way (the chunk's state is then incomplete)
 static int pf_chunk(q35_model *m, const int *tokens, const float *emb, int T, int pos0) {
     q35_pf_row0 = emb ? -1 : pos0;   // image chunks: rows are not token indexes
+    if (m->c.q4) return pf_chunk_q4(m, tokens, emb, T, pos0);
     const q35_cfg *c = &m->c;
     q35_pfbuf *b = pf_get(m);
     const int D = c->n_embd;
@@ -2728,7 +3589,7 @@ float *q35_prefill(q35_model *m, const int *tokens, int n, int pos0) {
     while (done < n - 1) {
         if (quarry_abort) { quarry_pf_done = pos0 + done; return NULL; }   // cancelled: state is valid up to here
         int T = n - 1 - done;
-        if (T > Q35_PF_T) T = Q35_PF_T;
+        if (T > pf_tm(m)) T = pf_tm(m);
         if (pf_snap) q35_state_save(m, pf_snap);
         if (pf_chunk(m, tokens + done, NULL, T, pos0 + done)) {
             q35_state_load(m, pf_snap);
@@ -2744,9 +3605,9 @@ float *q35_prefill(q35_model *m, const int *tokens, int n, int pos0) {
 void q35_prefill_embd(q35_model *m, const float *emb, int n, int row0, const int *rp) {
     q35_kv_from(m, row0);
     const int D = m->c.n_embd;
-    int *crp = malloc(sizeof(int) * 3 * Q35_PF_T);
+    int *crp = malloc(sizeof(int) * 3 * pf_tm(m));
     for (int done = 0; done < n;) {
-        const int T = n - done < Q35_PF_T ? n - done : Q35_PF_T;
+        const int T = n - done < pf_tm(m) ? n - done : pf_tm(m);
         for (int k = 0; k < 3; k++) memcpy(crp + k * T, rp + k * n + done, sizeof(int) * T);
         m->pf_rp = crp;
         pf_chunk(m, NULL, emb + (size_t)done * D, T, row0 + done);

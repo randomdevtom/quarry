@@ -38,6 +38,9 @@ void quantize_row_q8_K(const float *x, block_q8_K *y, int64_t n);
 float vec_dot_q3_K_q8_K_ref(int n, const block_q3_K *x, const block_q8_K *y);
 float vec_dot_q6_K_q8_K_ref(int n, const block_q6_K *x, const block_q8_K *y);
 float vec_dot_q3_K_q8_K(int n, const block_q3_K *x, const block_q8_K *y);
+float vec_dot_iq3_xxs_q8_K(int n, const void *x, const block_q8_K *y);
+float vec_dot_iq3_s_q8_K(int n, const void *x, const block_q8_K *y);
+float vec_dot_iq4_xs_q8_K(int n, const void *x, const block_q8_K *y);
 float vec_dot_q6_K_q8_K(int n, const block_q6_K *x, const block_q8_K *y);
 
 // ---- batched path: unpack a Q3_K row once, then dot it with many activation rows ----
@@ -65,6 +68,15 @@ typedef struct {
 } q3k_s8;
 
 void q3k_repack_row(const block_q3_K *x, int n, q3k_s8 *out);
+void iq3_repack_row(int type, const void *row, int n, q3k_s8 *out);
+void iq3n4_repack_row(const void *row, int n, q3k_s8 *out);   // GT_IQ3S_N4   // GT_IQ3_XXS / GT_IQ3_S
+void iq4xs_repack_row(const void *row, int n, q3k_s8 *out);
+void q8k_permute_iq(const block_q8_K *x, block_q8_K *out, int n);
+float vec_dot_iq3_xxs_q8p(int n, const void *x, const block_q8_K *y);   // y from q8k_permute_iq
+float vec_dot_iq3_s_q8p(int n, const void *x, const block_q8_K *y);
+void vec_dot2_iq3_xxs_q8p(int n, const void *x, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
+void vec_dot2_iq3_s_q8p(int n, const void *x, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
+void vec_dot2_q6_K_q8_K(int n, const block_q6_K *x, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
 // activations as unsigned bytes (q8 + 128) with one scale per 256 values
 void quantize_row_u8(const float *x, uint8_t *xu, float *dx, int n);
 // out[t * out_stride] = dot(row, token t) for t in [0, T)
@@ -97,6 +109,7 @@ int dequant_row(int type, const void *x, float *y, int64_t n);
 // activations in 32-value blocks (for Q8_0/Q5_0 weights): qs[n], d[n/32], s[n/32] = sum of qs
 typedef struct { int8_t *qs; float *d; int32_t *s; } act32;
 void quantize_row_a32(const float *x, act32 a, int64_t n);
+void vec_dot2_q8_0_a32(int n, const block_q8_0 *x, act32 a0, act32 a1, float *r0, float *r1);
 
 float vec_dot_q8_0_a32(int n, const block_q8_0 *x, act32 a);
 float vec_dot_q5_0_a32(int n, const block_q5_0 *x, act32 a);
@@ -117,6 +130,15 @@ void vec_dot2_q5_K_q8_K(int n, const block_q5_K *x, const block_q8_K *y0, const 
 // scale vector serves the whole block. Activations use the same order (q8k_permute_kr); their
 // bsums stay in natural order (only sub-block sums are needed).
 #define GT_Q4_KR 100
+// IQ3_S re-stored as exact 4-bit values (see quants.c): same weights, faster to unpack
+float vec_dot_iq4xs_q8_K(int n, const void *vx, const block_q8_K *y);   // IQ4_XS, Quarry's kernel
+void vec_dot2_iq4xs_q8_K(int n, const void *vx, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
+#define GT_IQ3S_N4 101
+#define IQ3S_BLOCK 110
+#define IQ3N4_BLOCK 134
+void iq3s_to_n4(uint8_t *data, unsigned long nblk);   // in place; room for nblk * IQ3N4_BLOCK bytes
+float vec_dot_iq3n4_q8_K(int n, const void *vx, const block_q8_K *y);
+void vec_dot2_iq3n4_q8_K(int n, const void *vx, const block_q8_K *y0, const block_q8_K *y1, float *r0, float *r1);
 void q4k_repack_kr(void *blocks, uint64_t n_blocks);
 void q8k_permute_kr(const block_q8_K *y, block_q8_K *yp, int n);
 float vec_dot_q4_KR_q8_KR(int n, const block_q4_K *x, const block_q8_K *yp);

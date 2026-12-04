@@ -135,9 +135,11 @@ def main():
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--bench", choices=["humaneval", "mbpp"], required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--stride", type=int, default=1, help="every Nth task (8: the README's 21-task subset)")
     ap.add_argument("--max-tokens", type=int, default=768)
     a = ap.parse_args()
     tasks = list(humaneval_tasks() if a.bench == "humaneval" else mbpp_tasks())
+    tasks = tasks[::a.stride]
     if a.limit:
         tasks = tasks[:a.limit]
     os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
